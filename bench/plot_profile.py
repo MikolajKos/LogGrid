@@ -1,8 +1,11 @@
 """Groups a perf profile of profile_chunk into components and draws a bar chart (SVG).
 
-Reads `perf report` output for a perf.data file and sums the self time of each
-sample into one of the groups below, matched by symbol. Kernel samples go to the
-tellg() group: in this loop the only system call per line is the lseek made by tellg().
+Reads every sample of a perf.data file with `perf script` and adds its period
+(self time) to one of the groups below, matched by the sampled symbol. Kernel
+samples are split by the system call they belong to, named by the libc wrapper
+in the stack: lseek belongs to tellg(), read to reading the file. User-space stacks
+may be cut short without frame pointers, so they are used only to tell whether
+istream::sentry was called from tellg() or from getline().
 
 Usage (from the repository root):
     python3 bench/plot_profile.py <perf.data> <out.svg> "<title>"
@@ -14,42 +17,90 @@ import subprocess
 import sys
 from html import escape
 
-# (label, pattern on "dso symbol"), checked in order; the first match wins
-GROUPS = [
-    ("tellg() z wywołaniem systemowym lseek",
-     r"istream::tellg|filebuf.*seekoff|llseek|istream::sentry|\[k\]"),
-    ("Parser wartości (ParseScaledValue, ParseDigits)", r"TelemetryParser::"),
-    ("FileProcessor::ProcessChunk (z wklejonymi ParseLine i GetField)", r"FileProcessor::ProcessChunk"),
-    ("std::getline i kopiowanie do std::string", r"std::getline|basic_string.*_M_append"),
-    ("libc bez symboli (memchr, kopiowanie pamięci)", r"libc\.so|memchr"),
-]
+TELLG = "tellg() z wywołaniem systemowym lseek"
+GETLINE = "std::getline i kopiowanie do std::string"
+KERNEL_READ = "Jądro: odczyt pliku (read)"
 OTHER = "pozostałe"
 
+# (label, pattern on "dso symbol") for user-space samples, checked in order; first match wins
+GROUPS = [
+    (TELLG, r"istream::tellg|filebuf.*seekoff|lseek"),
+    ("Parser wartości (ParseScaledValue, ParseDigits)", r"TelemetryParser::"),
+    ("FileProcessor::ProcessChunk (z wklejonymi ParseLine i GetField)", r"FileProcessor::ProcessChunk"),
+    (GETLINE, r"std::getline|basic_string.*_M_append|istream::sentry"),
+    ("libc (memchr, kopiowanie pamięci)", r"libc\.so|memchr"),
+]
 
-def load_groups(data_path):
+
+def perf_binary():
     perf = sorted(glob.glob("/usr/lib/linux-tools/*/perf"))
     if not perf:
         sys.exit("perf not found in /usr/lib/linux-tools (sudo apt install linux-tools-generic)")
-    out = subprocess.run([perf[-1], "report", "-i", data_path, "--stdio", "--no-children",
-                          "-g", "none", "--sort", "dso,symbol"],
+    return perf[-1]
+
+
+def samples(data_path):
+    """Yields (period, frames) per sample; frames are (symbol, dso), innermost first."""
+    out = subprocess.run([perf_binary(), "script", "-i", data_path, "-F", "period,ip,sym,dso"],
                          capture_output=True, text=True, check=True).stdout
-    totals = {label: 0.0 for label, _ in GROUPS}
-    totals[OTHER] = 0.0
-    for line in out.splitlines():
-        m = re.match(r"\s*([\d.]+)%\s+(.*)", line)
-        if not m:
-            continue
-        share, rest = float(m.group(1)), m.group(2)
-        for label, pattern in GROUPS:
-            if re.search(pattern, rest):
-                totals[label] += share
-                break
+    period, frames = None, []
+    for line in out.splitlines() + [""]:
+        if not line.strip():
+            if period is not None and frames:
+                yield period, frames
+            period, frames = None, []
+        elif period is None:
+            period = int(line.split()[0])
         else:
-            totals[OTHER] += share
-    return totals
+            m = re.match(r"\s*[0-9a-f]+\s+(.*)\s+\((.*)\)$", line)
+            if m:
+                frames.append((m.group(1), m.group(2)))
 
 
-def render(totals, title):
+def classify(frames):
+    symbol, dso = frames[0]
+    if dso == "[kernel.kallsyms]":
+        # Most kernel time is the system call entry and exit itself, so the
+        # call is named by the libc wrapper above it in the stack (llseek, read)
+        names = [sym for sym, _ in frames]
+        if any("lseek" in n or "tellg" in n for n in names):
+            return TELLG
+        if any(n.startswith("read@") or n in ("read", "__libc_read") or "sys_read" in n
+               or "underflow" in n for n in names):
+            return KERNEL_READ
+        return OTHER                # page faults, program start and exit
+    if "istream::sentry" in symbol:
+        return TELLG if any("tellg" in sym for sym, _ in frames[1:]) else GETLINE
+    for label, pattern in GROUPS:
+        if re.search(pattern, f"{dso} {symbol}"):
+            return label
+    return OTHER
+
+
+def recorded_input(data_path):
+    """File name passed to profile_chunk, read from the command line stored in perf.data."""
+    out = subprocess.run([perf_binary(), "report", "-i", data_path, "--header-only"],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith("# cmdline :"):
+            for arg in line.split()[3:]:
+                if arg.startswith("/") and "profile_chunk" not in arg and not arg.endswith("perf"):
+                    return arg.rsplit("/", 1)[1]
+    return "?"
+
+
+def load_groups(data_path):
+    """Percent of the total sampled period per group."""
+    totals = {label: 0.0 for label, _ in GROUPS}
+    totals[KERNEL_READ] = 0.0
+    totals[OTHER] = 0.0
+    for period, frames in samples(data_path):
+        totals[classify(frames)] += period
+    total = sum(totals.values())
+    return {label: 100 * value / total for label, value in totals.items()}
+
+
+def render(totals, title, input_name):
     rows = sorted(((l, v) for l, v in totals.items() if l != OTHER), key=lambda r: -r[1])
     rows.append((OTHER, totals[OTHER]))
     width, row_h, top, left = 820, 46, 92, 380
@@ -69,7 +120,7 @@ def render(totals, title):
            f'<rect width="{width}" height="{height}" fill="var(--surface)"/>',
            f'<text x="24" y="34" font-size="18" font-weight="600">{escape(title)}</text>',
            '<text x="24" y="58" font-size="13" class="muted">Udział próbek perf (czas własny funkcji), '
-           'build RelWithDebInfo, ch60.csv w jednym wątku</text>']
+           f'build RelWithDebInfo, {escape(input_name)} w jednym wątku</text>']
     for i, (label, value) in enumerate(rows):
         y = top + i * row_h
         cls = "--hi" if label.startswith("tellg") else "--lo"
@@ -87,7 +138,7 @@ def main():
         sys.exit('usage: python3 bench/plot_profile.py <perf.data> <out.svg> "<title>"')
     totals = load_groups(sys.argv[1])
     with open(sys.argv[2], "w") as f:
-        f.write(render(totals, sys.argv[3]))
+        f.write(render(totals, sys.argv[3], recorded_input(sys.argv[1])))
     for label, value in sorted(totals.items(), key=lambda r: -r[1]):
         print(f"{value:5.1f}%  {label}")
 
