@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 460" width="820" height="460" role="img" aria-label="Processing time with a Worker failure (kill -9), ch60x8.csv">
+<style>:root { --surface: #ffffff; --text: #191919; --muted: #666666; --grid: #e6e6e6; --bar: #257de0; --dot: #257de0; } @media (prefers-color-scheme: dark) { :root { --surface: #191919; --text: #efefef; --muted: #9c9c9c; --grid: #333333; --bar: #338ced; --dot: #338ced; } }
+      text { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; fill: var(--text); }
+      .muted { fill: var(--muted); }
+      .grid { stroke: var(--grid); stroke-width: 1; }
+      .bar { fill: var(--bar); }
+      .err line { stroke: var(--text); stroke-width: 2; stroke-linecap: round; }
+      .bar:hover { opacity: 0.8; }
+    </style>
+<rect width="820" height="460" fill="var(--surface)"/>
+<text x="64" y="34" font-size="18" font-weight="600">Processing time with a Worker failure (kill -9)</text>
+<text x="64" y="58" font-size="13" class="muted">ch60x8.csv, 4965 MB, 2 Workers × 2 CPU × 2 threads, commit dda080d, 38 runs, all matching the reference</text>
+<text x="64" y="76" font-size="13" class="muted">Bar: mean, whiskers: ± one standard deviation; the first run of each series is left out</text>
+<line class="grid" x1="64" x2="796" y1="396.0" y2="396.0"/>
+<text x="54" y="400.0" font-size="12" class="muted" text-anchor="end">0 s</text>
+<line class="grid" x1="64" x2="796" y1="358.5" y2="358.5"/>
+<text x="54" y="362.5" font-size="12" class="muted" text-anchor="end">0.5 s</text>
+<line class="grid" x1="64" x2="796" y1="321.0" y2="321.0"/>
+<text x="54" y="325.0" font-size="12" class="muted" text-anchor="end">1 s</text>
+<line class="grid" x1="64" x2="796" y1="283.5" y2="283.5"/>
+<text x="54" y="287.5" font-size="12" class="muted" text-anchor="end">1.5 s</text>
+<line class="grid" x1="64" x2="796" y1="246.0" y2="246.0"/>
+<text x="54" y="250.0" font-size="12" class="muted" text-anchor="end">2 s</text>
+<line class="grid" x1="64" x2="796" y1="208.5" y2="208.5"/>
+<text x="54" y="212.5" font-size="12" class="muted" text-anchor="end">2.5 s</text>
+<line class="grid" x1="64" x2="796" y1="171.0" y2="171.0"/>
+<text x="54" y="175.0" font-size="12" class="muted" text-anchor="end">3 s</text>
+<line class="grid" x1="64" x2="796" y1="133.5" y2="133.5"/>
+<text x="54" y="137.5" font-size="12" class="muted" text-anchor="end">3.5 s</text>
+<line class="grid" x1="64" x2="796" y1="96.0" y2="96.0"/>
+<text x="54" y="100.0" font-size="12" class="muted" text-anchor="end">4 s</text>
+<path class="bar" d="M127.5,396.0 L127.5,224.8 Q127.5,220.8 131.5,220.8 L179.5,220.8 Q183.5,220.8 183.5,224.8 L183.5,396.0 Z"><title>no failure: mean 2.34 s ± 0.03 s, n = 8</title></path>
+<g class="err"><title>no failure: σ = 0.032 s</title><line x1="155.5" x2="155.5" y1="218.4" y2="223.2"/><line x1="145.5" x2="165.5" y1="218.4" y2="218.4"/><line x1="145.5" x2="165.5" y1="223.2" y2="223.2"/></g>
+<text x="155.5" y="206.4" font-size="13" font-weight="600" text-anchor="middle">2.34 s</text>
+<text x="155.5" y="418" font-size="13" text-anchor="middle">no failure</text>
+<text x="155.5" y="436" font-size="12" class="muted" text-anchor="middle">n = 8, σ = 0.03 s</text>
+<path class="bar" d="M310.5,396.0 L310.5,191.6 Q310.5,187.6 314.5,187.6 L362.5,187.6 Q366.5,187.6 366.5,191.6 L366.5,396.0 Z"><title>kill after 75%: mean 2.78 s ± 0.04 s, n = 10</title></path>
+<g class="err"><title>kill after 75%: σ = 0.044 s</title><line x1="338.5" x2="338.5" y1="184.4" y2="190.9"/><line x1="328.5" x2="348.5" y1="184.4" y2="184.4"/><line x1="328.5" x2="348.5" y1="190.9" y2="190.9"/></g>
+<text x="338.5" y="172.4" font-size="13" font-weight="600" text-anchor="middle">2.78 s (+19%)</text>
+<text x="338.5" y="418" font-size="13" text-anchor="middle">kill after 75%</text>
+<text x="338.5" y="436" font-size="12" class="muted" text-anchor="middle">n = 10, σ = 0.04 s</text>
+<path class="bar" d="M493.5,396.0 L493.5,157.0 Q493.5,153.0 497.5,153.0 L545.5,153.0 Q549.5,153.0 549.5,157.0 L549.5,396.0 Z"><title>kill after 50%: mean 3.24 s ± 0.02 s, n = 10</title></path>
+<g class="err"><title>kill after 50%: σ = 0.019 s</title><line x1="521.5" x2="521.5" y1="151.6" y2="154.5"/><line x1="511.5" x2="531.5" y1="151.6" y2="151.6"/><line x1="511.5" x2="531.5" y1="154.5" y2="154.5"/></g>
+<text x="521.5" y="139.6" font-size="13" font-weight="600" text-anchor="middle">3.24 s (+39%)</text>
+<text x="521.5" y="418" font-size="13" text-anchor="middle">kill after 50%</text>
+<text x="521.5" y="436" font-size="12" class="muted" text-anchor="middle">n = 10, σ = 0.02 s</text>
+<path class="bar" d="M676.5,396.0 L676.5,115.7 Q676.5,111.7 680.5,111.7 L728.5,111.7 Q732.5,111.7 732.5,115.7 L732.5,396.0 Z"><title>kill after 25%: mean 3.79 s ± 0.06 s, n = 10</title></path>
+<g class="err"><title>kill after 25%: σ = 0.059 s</title><line x1="704.5" x2="704.5" y1="107.3" y2="116.1"/><line x1="694.5" x2="714.5" y1="107.3" y2="107.3"/><line x1="694.5" x2="714.5" y1="116.1" y2="116.1"/></g>
+<text x="704.5" y="95.3" font-size="13" font-weight="600" text-anchor="middle">3.79 s (+62%)</text>
+<text x="704.5" y="418" font-size="13" text-anchor="middle">kill after 25%</text>
+<text x="704.5" y="436" font-size="12" class="muted" text-anchor="middle">n = 10, σ = 0.06 s</text>
+</svg>

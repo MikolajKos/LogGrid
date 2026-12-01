@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 460" width="820" height="460" role="img" aria-label="Processing time without a failure, ch60x8.csv">
+<style>:root { --surface: #ffffff; --text: #191919; --muted: #666666; --grid: #e6e6e6; --bar: #257de0; --dot: #257de0; } @media (prefers-color-scheme: dark) { :root { --surface: #191919; --text: #efefef; --muted: #9c9c9c; --grid: #333333; --bar: #338ced; --dot: #338ced; } }
+      text { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; fill: var(--text); }
+      .muted { fill: var(--muted); }
+      .grid { stroke: var(--grid); stroke-width: 1; }
+      .bar { fill: var(--bar); }
+      .err line { stroke: var(--text); stroke-width: 2; stroke-linecap: round; }
+      .bar:hover { opacity: 0.8; }
+    </style>
+<rect width="820" height="460" fill="var(--surface)"/>
+<text x="64" y="34" font-size="18" font-weight="600">Processing time without a failure</text>
+<text x="64" y="58" font-size="13" class="muted">ch60x8.csv, 4965 MB, 2 Workers × 2 CPU × 2 threads, 20 runs, all matching the reference</text>
+<text x="64" y="76" font-size="13" class="muted">Bar: mean, whiskers: ± one standard deviation; the first run of each series is left out</text>
+<line class="grid" x1="64" x2="796" y1="396.0" y2="396.0"/>
+<text x="54" y="400.0" font-size="12" class="muted" text-anchor="end">0 s</text>
+<line class="grid" x1="64" x2="796" y1="336.0" y2="336.0"/>
+<text x="54" y="340.0" font-size="12" class="muted" text-anchor="end">2 s</text>
+<line class="grid" x1="64" x2="796" y1="276.0" y2="276.0"/>
+<text x="54" y="280.0" font-size="12" class="muted" text-anchor="end">4 s</text>
+<line class="grid" x1="64" x2="796" y1="216.0" y2="216.0"/>
+<text x="54" y="220.0" font-size="12" class="muted" text-anchor="end">6 s</text>
+<line class="grid" x1="64" x2="796" y1="156.0" y2="156.0"/>
+<text x="54" y="160.0" font-size="12" class="muted" text-anchor="end">8 s</text>
+<line class="grid" x1="64" x2="796" y1="96.0" y2="96.0"/>
+<text x="54" y="100.0" font-size="12" class="muted" text-anchor="end">10 s</text>
+<path class="bar" d="M219.0,396.0 L219.0,160.3 Q219.0,156.3 223.0,156.3 L271.0,156.3 Q275.0,156.3 275.0,160.3 L275.0,396.0 Z"><title>tellg() per line: mean 7.99 s ± 0.07 s, n = 10</title></path>
+<g class="err"><title>tellg() per line: σ = 0.067 s</title><line x1="247.0" x2="247.0" y1="154.3" y2="158.3"/><line x1="237.0" x2="257.0" y1="154.3" y2="154.3"/><line x1="237.0" x2="257.0" y1="158.3" y2="158.3"/></g>
+<text x="247.0" y="142.3" font-size="13" font-weight="600" text-anchor="middle">7.99 s</text>
+<text x="247.0" y="418" font-size="13" text-anchor="middle">tellg() per line</text>
+<text x="247.0" y="436" font-size="12" class="muted" text-anchor="middle">n = 10, σ = 0.07 s, commit ce61487</text>
+<path class="bar" d="M585.0,396.0 L585.0,329.4 Q585.0,325.4 589.0,325.4 L637.0,325.4 Q641.0,325.4 641.0,329.4 L641.0,396.0 Z"><title>read position tracked: mean 2.35 s ± 0.04 s, n = 10</title></path>
+<g class="err"><title>read position tracked: σ = 0.043 s</title><line x1="613.0" x2="613.0" y1="324.1" y2="326.7"/><line x1="603.0" x2="623.0" y1="324.1" y2="324.1"/><line x1="603.0" x2="623.0" y1="326.7" y2="326.7"/></g>
+<text x="613.0" y="312.1" font-size="13" font-weight="600" text-anchor="middle">2.35 s (3.4× faster)</text>
+<text x="613.0" y="418" font-size="13" text-anchor="middle">read position tracked</text>
+<text x="613.0" y="436" font-size="12" class="muted" text-anchor="middle">n = 10, σ = 0.04 s, commit dda080d</text>
+</svg>

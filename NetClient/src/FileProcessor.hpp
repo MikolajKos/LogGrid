@@ -50,6 +50,8 @@ public:
         uint64_t currentPos = static_cast<uint64_t>(file.tellg());
         
         while (currentPos < endByte && std::getline(file, line)) {
+            currentPos += line.size() + (file.eof() ? 0 : 1);
+
             // For Windows format (CRLF) delete '\r'
             if (!line.empty() && line.back() == '\r')
                 line.pop_back();
@@ -58,16 +60,6 @@ public:
 
             // Check and update statistics
             value ? batch.stats.Add(*value) : batch.stats.AddError();
-
-            // Position update
-            std::streampos pos = file.tellg();
-
-            // On EOF getline returns -1, but negative number cannot be store within uint64_t
-            if (pos == std::streampos(-1)) {
-                break;
-            }
-
-            currentPos = static_cast<uint64_t>(pos);
         }
 
         return batch;

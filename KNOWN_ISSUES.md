@@ -1,6 +1,6 @@
 # LogGrid: znane problemy
 
-Stan na 10 listopada 2026, zaktualizowany 24 listopada 2026 po przejściu z wyszukiwania regexem na statystyki telemetryczne (gałąź `feat/telemetry-stats`). Uwagi z przeglądów PR #45 i z pracy nad testami mastera. Przy realizacji odznaczaj punkty albo przenoś je do zgłoszeń na GitHubie.
+Stan na 10 listopada 2026, zaktualizowany 24 listopada 2026 po przejściu z wyszukiwania regexem na statystyki telemetryczne (gałąź `feat/telemetry-stats`) i 1 grudnia 2026 po zmianach wydajności (gałąź `fix/tcp-nodelay`). Uwagi z przeglądów PR #45 i z pracy nad testami mastera. Przy realizacji odznaczaj punkty albo przenoś je do zgłoszeń na GitHubie.
 
 ## Czas życia obiektów (krok 2 planu)
 
@@ -24,11 +24,18 @@ Stan na 10 listopada 2026, zaktualizowany 24 listopada 2026 po przejściu z wysz
 ## Wydajność i pomiary
 
 - [x] **`maxResults` jest limitem na chunk po stronie workera.** Każdy chunk może odesłać do `maxResults` pełnych linii, a master zapisuje tylko pierwsze `maxResults` w całej sesji i resztę odrzuca. Przy 400 chunkach to do 4 mln przesłanych linii. Nieaktualne po przejściu na statystyki: worker nie odsyła linii, a `maxResults` usunięto z API i protokołu.
-- [ ] `FileProcessor` woła `tellg()` po każdej linii. Przy prostym przetwarzaniu linii to kilkukrotny narzut, więc pozycję lepiej liczyć z długości wczytanych danych.
+- [x] `FileProcessor` woła `tellg()` po każdej linii. Przy prostym przetwarzaniu linii to kilkukrotny narzut, więc pozycję lepiej liczyć z długości wczytanych danych. Rozwiązane w `a024677`: pozycja liczona z długości linii. Na desktopie z Linuksem cała sesja na `ch60x8.csv` z `TCP_NODELAY` skróciła się z 7,99 s do 2,35 s (`bench/results/2026-12-01_nodelay`).
+- [ ] **Nagłówek i treść komunikatu idą dwoma osobnymi `async_write`** (`WriteHeader`, potem `WriteBody` w `net_connection.hpp`). Bez `TCP_NODELAY` algorytm Nagle'a z opóźnionym ACK wstrzymywał treść i sesja trwała dwumodalnie 4 albo 26 s. Obejście w `dda080d`: `TCP_NODELAY` na obu końcach połączenia. Nadal zostają dwa wywołania systemowe i zwykle dwa pakiety na komunikat. Kierunek: jeden `async_write` z sekwencją dwóch buforów (nagłówek i treść), który asio wysyła jednym `writev`.
 - [x] `std::regex_search` po każdej linii przerabia około 64 MB/s na wątek, kilka razy wolniej niż zwykłe wyszukiwanie tekstu. Nieaktualne: w `dd00a00` regex zastąpiono parserem telemetrii. Pierwszy pomiar 24 listopada 2026 na laptopie: ok. 52 MB/s na CPU przy limicie 2 CPU (`PLAN_STYCZEN_2027.md`, tabela „Stan obecny”).
 - [x] **`bench/kill_worker.py` nie pasuje do nowego API.** Wysyła `keyword` i porównuje `totalMatches` z `grep -c`, a po przejściu na statystyki nie ma ani jednego, ani drugiego. Trzeba go przepisać na statystyki i program referencyjny Janka (osobny PR). Rozwiązane na gałęzi `test/bench-telemetry-stats`: skrypt analizuje zbiór telemetryczny (`--dataset`) i porównuje statystyki z `tools/reference/ref.py` przez `==`.
 - [ ] **`bench/kill_worker.py` odczytuje stan klastra z tekstu logów mastera** (`"Hello message"`, `"Reclaimed task"`). Zmiana treści komunikatu, np. poprawka literówki „recived”, po cichu psuje skrypt: każdy przebieg z zabiciem staje się INVALID albo `wait_for_workers` kończy się limitem czasu. Kierunek: liczniki połączonych workerów, wykrytych awarii i odzyskanych zadań w `/api/status`, potrzebne i tak do metryk z kroku 4.
 - [x] Worker liczy wątki z `hardware_concurrency()` − 1, które przy limicie `cpus` kontenera widzi wszystkie logiczne CPU maszyny. Na maszynie z 12 logicznymi CPU worker z limitem 2 CPU uruchamiał 11 wątków i zgłaszał 11 slotów, przez co pomiary skalowania były zniekształcone. Obejście w `ef94927`: zmienna `LOGGRID_WORKER_THREADS`, a `bench/kill_worker.py` ustawia ją zgodnie z `--worker-cpus`. Tryb automatyczny nadal nie widzi limitu.
+
+## Kod i narzędzia
+
+- [ ] **Log błędu `TCP_NODELAY` u workera wypisuje `[0]`.** `EnableNoDelay()` w `net_connection.hpp` loguje `id`, a po stronie klienta `ConnectToServer` nigdy go nie ustawia. Kierunek: w komunikacie strona połączenia albo adres zdalny zamiast `id`.
+- [ ] **Brak komentarzy Doxygen przy `FileProcessor::ProcessChunk`, `connection::ConnectToClient` i `connection::ConnectToServer`**, wbrew zasadzie z `CLAUDE.md`. Przy `ProcessChunk` trzeba opisać niezmiennik pozycji: `line.size()` plus 1 za `\n` (oprócz ostatniej linii bez `\n`), liczone przed usunięciem `\r`, ma dawać to samo co dawny `tellg()`, bo od tego zależą granice chunków. Dziś opisuje to tylko komentarz w teście.
+- [ ] **`profile_chunk` nie ogranicza argumentu `chunk_mb`.** `strtoull(argv[2]) * 1024 * 1024` może przekroczyć zakres `uint64_t`, a wtedy `offset + chunkSize` się zawija i profil dotyczy innego podziału niż podany. Kierunek: odrzucać `chunk_mb` większe niż rozmiar pliku. Dotyczy tylko narzędzia do profilowania.
 
 ## Protokół i bezpieczeństwo
 

@@ -72,6 +72,7 @@ add_subdirectory(NetCommon)
 add_subdirectory(NetServer)
 add_subdirectory(NetClient)
 add_subdirectory(tests)
+add_subdirectory(bench)
 
 # ==========================================
 # Code Coverage
