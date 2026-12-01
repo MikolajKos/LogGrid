@@ -54,7 +54,7 @@ odbiorca ← wyniki ← master ←───────────────�
 | Czas życia połączeń | Handlery trzymają `shared_from_this()`. Otwarte: kolejność niszczenia w `WorkerClient` (`KNOWN_ISSUES.md`) |
 | Sanitizery | Opcja `LOGGRID_SANITIZER`, ASan/UBSan i TSan czyste lokalnie i dodane do CI |
 | Build obrazów | Release (`-O3`), wcześniej bez optymalizacji, około 8 razy wolniej |
-| Skrypt pomiarowy | `bench/kill_worker.py`: liczba workerów, liczba zabitych, limit CPU, wyniki w CSV. Nie działa z API statystyk: wysyła `keyword` i porównuje wynik z `grep -c` |
+| Skrypt pomiarowy | `bench/kill_worker.py`: liczba workerów, liczba zabitych, limit CPU, wyniki w CSV. Na gałęzi `test/bench-telemetry-stats` przerobiony na statystyki: `--dataset`, porównanie z `tools/reference/ref.py` przez `==` |
 | Rozmiar chunka | Stała `CHUNK_SIZE` w `MasterServer.cpp`: 5 MB przy `DOCKER_DEBUG` (obecnie włączone), inaczej 128 MB |
 | Liczba wątków workera | Z `LOGGRID_WORKER_THREADS`, bez niej wątki maszyny − 1. Skrypt pomiarowy dopasowuje ją do limitu CPU |
 | Host mastera | Stała w kodzie workera, `master-node` |

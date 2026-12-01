@@ -51,7 +51,7 @@ Worker   Worker        ← each Worker runs a local ThreadPool
 
 * **Master-Worker Pipeline** — Master splits log files into byte-aligned chunks and saturates every Worker thread with parallel tasks on connect. As each chunk completes, it is immediately replenished — eliminating idle gaps and maximising throughput.
 * **Mergeable Statistics** — Workers return per-chunk `count`, `sum`, `min` and `max` as fixed-point integers (value × 10¹⁰), and the Master merges them with the accumulator model (`Add`/`Merge`, as in Flink's `AggregateFunction`). Integer addition does not depend on order, so the result does not depend on which chunk finishes first or which Worker processed it. A sum that does not fit in `int64_t` is reported with `overflow: true`.
-* **Fault Tolerance** — On Worker disconnect, all in-flight tasks are atomically reclaimed and redistributed across every available idle Worker in a single pass — zero manual intervention, zero lost work. Verified on a Docker Compose cluster: in 73 runs a Worker was killed with `kill -9` at 5–95% of the work, and every session finished with all chunks done and a match count equal to `grep -c` (see [Benchmarks](#benchmarks)). These runs used the earlier regex search; the benchmark has not been moved to the statistics yet.
+* **Fault Tolerance** — On Worker disconnect, all in-flight tasks are atomically reclaimed and redistributed across every available idle Worker in a single pass — zero manual intervention, zero lost work. Verified on a Docker Compose cluster: in 73 runs a Worker was killed with `kill -9` at 5–95% of the work, and every session finished with all chunks done and a match count equal to `grep -c` (see [Benchmarks](#benchmarks)). These runs used the earlier regex search; the benchmark now checks the telemetry statistics against the reference program instead.
 * **Async, Non-Blocking API** — Built on standalone ASIO (`io_context`). The legacy blocking `promise/future` patterns were removed. The REST API is fully asynchronous, allowing clients to poll live search states.
 * **Stateless Workers, Persistent Connections** — Workers advertise their thread capacity on connect and remain alive between search sessions — ready to serve the next request without reconnection overhead.
 * **Fully Containerized** — One `docker compose up --build` spins up the entire distributed cluster. Multi-stage Docker builds in Release mode, a shared log volume, and one scalable Worker service (`--scale worker=N`).
@@ -136,25 +136,22 @@ CI runs the test suites in the Release Docker image and in separate ASan/UBSan a
 
 ## Benchmarks
 
-> [!WARNING]
-> `bench/kill_worker.py` was written for the earlier regex search: it still sends `keyword` and compares `totalMatches` with `grep -c`, so it does not work with the statistics API. Moving it to the statistics and the reference program is tracked in `KNOWN_ISSUES.md`. The description below is for that version.
-
-`bench/kill_worker.py` checks task recovery on the Docker Compose cluster. It starts the cluster, runs a search, kills Workers with SIGKILL once a given fraction of chunks is done, and compares the result with `grep -c` on the same files. Each run is PASS, FAIL (wrong count, hung session or a master failure after the search started), INVALID (the kill did not test recovery) or ERROR (the cluster did not start), and is saved as one CSV row in `bench/results/`.
+`bench/kill_worker.py` runs the Docker Compose cluster on a telemetry dataset from `/data/logs` and compares the statistics with the reference program `tools/reference/ref.py`: `count`, `errors`, `sumScaled`, `minScaled` and `maxScaled` must be equal, `failedChunks` must be 0 and the sum must not overflow. Optionally it kills Workers with SIGKILL once a given fraction of chunks is done. Each run is PASS, FAIL (statistics differ from the reference, hung session or a master failure after the search started), INVALID (the kill did not test recovery) or ERROR (the cluster did not start), and is saved as one CSV row with its time in `bench/results/`.
 
 ```bash
-# Run without a failure, then kills at 5/25/50/75/95% of chunks, 5 times
-python3 bench/kill_worker.py --kill-at 0.05 0.25 0.5 0.75 0.95 --repeat 5
+# Run without a failure, then kills at 25/50/75% of chunks
+python3 bench/kill_worker.py --dataset ch60.csv
+
+# Timing runs only, 5 times
+python3 bench/kill_worker.py --dataset ch60.csv --kill-at --repeat 5
 
 # 4 Workers limited to 2 CPUs each, kill 2 of them halfway
-python3 bench/kill_worker.py --workers 4 --worker-cpus 2 --kill-count 2 --kill-at 0.5
-
-# 2 CPUs and 4 threads per Worker, runs without a failure only
-python3 bench/kill_worker.py --worker-cpus 2 --worker-threads 4 --kill-at
+python3 bench/kill_worker.py --dataset ch60.csv --workers 4 --worker-cpus 2 --kill-count 2 --kill-at 0.5
 ```
 
 With `--worker-cpus`, the script sets the Worker thread count to the CPU limit rounded up; `--worker-threads N` sets another value. Both are saved in every CSV row.
 
-Run it from the repository root. Test data comes from [CrazyPrinter API](https://github.com/MikolajKos/crazy-printer-api) and is generated on first use if the dataset directory does not exist. These runs check correctness on a single machine; they are not performance benchmarks.
+Run it from the repository root. `--dataset` is a file, or a directory of `*.csv` files without subdirectories, under `/data/logs`. The reference is read from `--reference`, or from `<dataset>.ref.json` next to the data; if that file is missing, older than the data or in an old format, `ref.py` is run and its output saved there. On a fast machine without a CPU limit, a 600 MB dataset is analyzed in under a second, so a Worker often finishes its tasks before `docker kill` takes effect and the run is INVALID; use `--worker-cpus` or a larger dataset for kill runs. These runs measure one local machine; timings are for relative comparisons.
 
 ---
 
@@ -252,7 +249,7 @@ Run it from the repository root. Test data comes from [CrazyPrinter API](https:/
 - [x] **Configurable Path Sandboxing** — `LOGGRID_INPUT_DIR` and `LOGGRID_OUTPUT_DIR` environment variables configure host/container paths with built-in Path Traversal protection
 - [x] **Comprehensive CI/CD & testing** — GoogleTest unit and integration suites (parametrized, edge-case, and real TCP end-to-end); gcov/lcov coverage pipeline; ASan/UBSan and TSan builds in CI
 - [x] **Containerization** — unified multi-stage `Dockerfile` with Release builds, Docker Compose with a scalable Worker service and optional CPU limit, port `8080` exposed for HTTP API
-- [x] **Recovery benchmark** — `bench/kill_worker.py` kills Workers during a search and checks the result against `grep -c` (regex version; not moved to the statistics yet)
+- [x] **Recovery benchmark** — `bench/kill_worker.py` kills Workers during an analysis and checks the statistics against the reference program `tools/reference/ref.py`
 
 ### Planned
 - [ ] **Cloud deployment** — Master and Workers on AWS EC2; shared log storage on EFS/S3; Worker nodes auto-registered on boot
