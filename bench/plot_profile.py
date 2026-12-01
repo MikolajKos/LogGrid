@@ -13,7 +13,9 @@ Usage (from the repository root):
 
 import argparse
 import glob
+import os
 import re
+import shutil
 import subprocess
 import sys
 from html import escape
@@ -34,10 +36,18 @@ GROUPS = [
 
 
 def perf_binary():
-    perf = sorted(glob.glob("/usr/lib/linux-tools/*/perf"))
-    if not perf:
-        sys.exit("perf not found in /usr/lib/linux-tools (sudo apt install linux-tools-generic)")
-    return perf[-1]
+    """perf for the running kernel, else perf on PATH, else the newest linux-tools version."""
+    kernel = f"/usr/lib/linux-tools/{os.uname().release}/perf"
+    if os.path.exists(kernel):
+        return kernel
+    on_path = shutil.which("perf")
+    if on_path:
+        return on_path
+    found = glob.glob("/usr/lib/linux-tools/*/perf")
+    if not found:
+        sys.exit("perf not found (sudo apt install linux-tools-generic)")
+    # Numeric order, so 6.8.0-100 comes after 6.8.0-99
+    return max(found, key=lambda p: [int(n) for n in re.findall(r"\d+", p)])
 
 
 def samples(data_path):
@@ -98,6 +108,8 @@ def load_groups(data_path):
     for period, frames in samples(data_path):
         totals[classify(frames)] += period
     total = sum(totals.values())
+    if total == 0:
+        sys.exit(f"no samples with call chains in {data_path}; record with perf record -g")
     return {label: 100 * value / total for label, value in totals.items()}
 
 

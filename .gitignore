@@ -83,6 +83,5 @@ __pycache__/
 .venv/
 
 # perf profiles (binary, tied to one build)
-perf.data
-perf.data.old
-*.data
+perf*.data
+perf*.data.old

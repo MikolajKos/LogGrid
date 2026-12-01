@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 460" width="820" height="460" role="img" aria-label="ch60x8.csv processing time by the moment a Worker is killed">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 460" width="820" height="460" role="img" aria-label="Processing time with a Worker failure (kill -9), ch60x8.csv">
 <style>:root { --surface: #ffffff; --text: #191919; --muted: #666666; --grid: #e6e6e6; --bar: #257de0; --dot: #257de0; } @media (prefers-color-scheme: dark) { :root { --surface: #191919; --text: #efefef; --muted: #9c9c9c; --grid: #333333; --bar: #338ced; --dot: #338ced; } }
       text { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; fill: var(--text); }
       .muted { fill: var(--muted); }

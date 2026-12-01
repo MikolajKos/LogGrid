@@ -3,9 +3,10 @@
 One column per scenario (no failure, kill after 75/50/25% of chunks): a bar for
 the mean with an error bar of one standard deviation. Only PASS runs are used.
 The first run of every series is dropped as a warm-up (cold page cache, fresh
-images). A series starts at the first row of a file and after any gap of more
-than WARMUP_GAP_S between consecutive rows, so a file with appended series loses
-each series' cold run.
+images). A series starts at the first row of a file and after any idle gap of
+more than WARMUP_GAP_S between two runs, so a file with appended series loses
+each series' cold run. kill_worker.py stamps a row when the run ends, so the idle
+gap is the time between two stamps minus the later run's own duration.
 
 With --compare, each LABEL=FILE pair becomes one bar of runs without a failure,
 for example the same setup before and after a code change; the label above each
@@ -34,7 +35,8 @@ COLORS = {
 SCENARIOS = [("", "no failure"), ("0.75", "kill after 75%"),
              ("0.5", "kill after 50%"), ("0.25", "kill after 25%")]
 
-# Runs within one series follow each other in well under this; a longer gap starts a new series
+# Between two runs of one series only the cluster restart passes (well under this);
+# a longer idle gap starts a new series
 WARMUP_GAP_S = 120
 
 
@@ -45,7 +47,9 @@ def warm_rows(path):
     previous = None
     for r in rows:
         stamp = datetime.datetime.fromisoformat(r["timestamp"])
-        warm_up = previous is None or (stamp - previous).total_seconds() > WARMUP_GAP_S
+        run_s = float(r["time_s"]) if r["time_s"] else 0.0  # empty for ERROR rows
+        idle = None if previous is None else (stamp - previous).total_seconds() - run_s
+        warm_up = idle is None or idle > WARMUP_GAP_S
         previous = stamp
         if not warm_up:
             yield r
@@ -67,9 +71,18 @@ def load_runs(paths):
     return times, meta, skipped
 
 
+# Settings that must match across --compare files, so a bar differs only by the code
+SETUP_KEYS = ("dataset", "size_mb", "workers", "worker_cpus", "worker_threads")
+
+
 def load_compare(pairs):
-    """(label, times, commit) per LABEL=FILE pair, using runs without a failure only."""
+    """(label, times, commit) per LABEL=FILE pair, using runs without a failure only.
+
+    Exits if the files were measured with different settings, since the chart
+    shows one setup for all bars and attributes the difference to the code.
+    """
     columns, meta, skipped = [], None, 0
+    setups = {}
     for pair in pairs:
         label, path = pair.split("=", 1)
         times, commits = [], set()
@@ -81,8 +94,13 @@ def load_compare(pairs):
                 continue
             times.append(float(r["time_s"]))
             commits.add(r["commit"])
+            setups.setdefault(tuple(r.get(k, "") for k in SETUP_KEYS), set()).add(label)
             meta = meta or r
         columns.append((label, times, ", ".join(sorted(commits))))
+    if len(setups) > 1:
+        lines = [f"  {dict(zip(SETUP_KEYS, setup))}: {', '.join(sorted(labels))}"
+                 for setup, labels in setups.items()]
+        sys.exit("--compare files use different settings:\n" + "\n".join(lines))
     return columns, meta, skipped
 
 
@@ -166,7 +184,7 @@ def render(columns, meta, skipped, title, scenario, compare):
         out.append(f'<path class="bar" d="{path}"><title>{escape(label)}: mean {mean:.2f} s '
                    f'± {sd:.2f} s, n = {len(values)}</title></path>')
         # Error bar: mean ± one standard deviation, with short caps
-        lo, hi = y(mean - sd), y(mean + sd)
+        lo, hi = y(max(0.0, mean - sd)), y(mean + sd)  # a time cannot go below 0
         cap = 10
         out.append(f'<g class="err"><title>{escape(label)}: σ = {sd:.3f} s</title>'
                    f'<line x1="{cx:.1f}" x2="{cx:.1f}" y1="{hi:.1f}" y2="{lo:.1f}"/>'
