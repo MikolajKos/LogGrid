@@ -37,10 +37,7 @@ namespace olc
                 if (m_nOwnerType == owner::server) {
                     if (m_socket.is_open()) {
                         id = uid;
-                        std::error_code optEc;
-                        m_socket.set_option(asio::ip::tcp::no_delay(true), optEc);
-                        if (optEc)
-                            std::cout << "[" << id << "] Failed to set TCP_NODELAY: " << optEc.message() << "\n";
+                        EnableNoDelay();
                         ReadHeader();
                     }
                 }
@@ -52,10 +49,7 @@ namespace olc
                     [this, self = this->shared_from_this(), funcHandler](std::error_code ec, asio::ip::tcp::endpoint endpoint) {
                         if (!ec) {
                             // Success
-                            std::error_code optEc;
-                            m_socket.set_option(asio::ip::tcp::no_delay(true), optEc);
-                            if (optEc)
-                                std::cout << "[" << id << "] Failed to set TCP_NODELAY: " << optEc.message() << "\n";
+                            EnableNoDelay();
                             ReadHeader();
                             funcHandler(true);
                         }
@@ -91,6 +85,14 @@ namespace olc
             }
             
         private:
+            void EnableNoDelay() {
+                std::error_code optEc;
+                m_socket.set_option(asio::ip::tcp::no_delay(true), optEc);
+                if (optEc) {
+                    std::cout << "[" << id << "] Failed to set TCP_NODELAY: " << optEc.message() << "\n";
+                }
+            }
+
             void ReadHeader() {
                     asio::async_read(m_socket, asio::buffer(&m_msgTemporaryIn.header, sizeof(message_header<T>)),
                     [this, self = this->shared_from_this()](asio::error_code ec, size_t length) {
