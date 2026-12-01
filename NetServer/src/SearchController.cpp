@@ -42,11 +42,11 @@ namespace {
     /**
      * @brief Converts merged telemetry statistics to the JSON part of the status response.
      *
-     * sum stays a scaled integer (value * scale), because above 2^53 a double cannot hold it exactly.
-     * min and max are returned as doubles: min / scale is the double nearest to the decimal value,
-     * the same one a parser gets from the text, so they still compare exactly with ==.
-     * min, max and mean are present only when at least one value was counted. After an overflow,
-     * sum holds a wrapped value, so sum and mean are left out; count, errors, min and max stay valid.
+     * sumScaled, minScaled and maxScaled are exact integers (value * scale). They are the source of
+     * truth: clients compare them with == and can merge them further without rounding. mean is a
+     * double for reading only. minScaled, maxScaled and mean are present only when at least one
+     * value was counted. After an overflow, sum holds a wrapped value, so sumScaled and mean are
+     * left out; count, errors, minScaled and maxScaled stay valid.
      */
     nlohmann::json StatsToJson(const LogSystem::TelemetryStats& stats) {
         nlohmann::json json = {
@@ -58,12 +58,12 @@ namespace {
         };
 
         if (!stats.overflow) {
-            json["sum"] = stats.sum;
+            json["sumScaled"] = stats.sum;
         }
 
         if (stats.count > 0) {
-            json["min"] = static_cast<double>(stats.min) / static_cast<double>(LogSystem::kValueScale);
-            json["max"] = static_cast<double>(stats.max) / static_cast<double>(LogSystem::kValueScale);
+            json["minScaled"] = stats.min;
+            json["maxScaled"] = stats.max;
 
             if (!stats.overflow) {
                 json["mean"] = static_cast<double>(stats.sum) / static_cast<double>(stats.count)

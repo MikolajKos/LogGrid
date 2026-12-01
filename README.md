@@ -108,8 +108,8 @@ curl -X POST http://localhost:8080/api/search \
 
 # 4. Poll for results
 curl -s http://localhost:8080/api/status/0 | python3 -m json.tool
-# → "state": "Done", "stats": {"count": 3, "errors": 0, "failedChunks": 0, "sum": 21693490000, "scale": 10000000000,
-#   "min": 0.7188446, "max": 0.7307469, "mean": 0.72311..., "overflow": false}
+# → "state": "Done", "stats": {"count": 3, "errors": 0, "failedChunks": 0, "sumScaled": 21693490000, "scale": 10000000000,
+#   "minScaled": 7188446000, "maxScaled": 7307469000, "mean": 0.72311..., "overflow": false}
 
 # 5. View live cluster logs
 docker compose logs -f
@@ -206,10 +206,10 @@ Run it from the repository root. Test data comes from [CrazyPrinter API](https:/
     "count": 14639410,
     "errors": 0,
     "failedChunks": 0,
-    "sum": 105473404436896030,
+    "sumScaled": 105473404436896030,
     "scale": 10000000000,
-    "min": 0.010827813,
-    "max": 0.9382211,
+    "minScaled": 108278130,
+    "maxScaled": 9382211000,
     "mean": 0.7204757871860685,
     "overflow": false
   }
@@ -221,15 +221,14 @@ Run it from the repository root. Test data comes from [CrazyPrinter API](https:/
 | `count` | Number of values parsed |
 | `errors` | Number of lines the parser rejected, including a CSV header and empty lines |
 | `failedChunks` | Number of chunks whose file a Worker could not open; their lines are not in `count` or `errors` |
-| `sum` | Sum scaled by `scale`, as an integer for exact comparison: `sum = 105473404436896030` means `10547340.4436896030` |
-| `min`, `max` | Smallest and largest value as floating-point numbers |
+| `sumScaled`, `minScaled`, `maxScaled` | Sum, smallest and largest value multiplied by `scale`, as exact integers: `minScaled = 108278130` means `0.010827813`. They are the source of truth: compare them with `==` and use them to merge results further |
 | `scale` | `10^kValueScaleDigits`, currently 10¹⁰ |
 | `mean` | `sum / count / scale` as a floating-point number |
-| `overflow` | `true` when the sum did not fit in `int64_t`; `sum` and `mean` are then left out |
+| `overflow` | `true` when the sum did not fit in `int64_t`; `sumScaled` and `mean` are then left out |
 
-`min`, `max` and `mean` are present only when `count > 0`; `sum` and `mean` are left out when `overflow` is `true`.
+`minScaled`, `maxScaled` and `mean` are present only when `count > 0`; `sumScaled` and `mean` are left out when `overflow` is `true`. `mean` is a floating-point number for reading only, computed from `sumScaled`, `count` and `scale`.
 
-`sum` is a 64-bit integer, usually above 2^53, so read it with a JSON parser that keeps 64-bit integer precision: Python's `json` does, JavaScript's `JSON.parse` and parsers that store every number as a double do not, and round the last digits.
+`sumScaled`, `minScaled` and `maxScaled` are 64-bit integers, and `sumScaled` is usually above 2^53, so read it with a JSON parser that keeps 64-bit integer precision: Python's `json` does, JavaScript's `JSON.parse` and parsers that store every number as a double do not, and round the last digits.
 
 > [!IMPORTANT]
 > `scanErrors` counts files and directories the Master could not examine while scanning. `"state": "Done"` with `scanErrors` above 0 means the search covered only part of the requested path. Likewise, `stats.failedChunks` above 0 means that a Worker could not open the file of some chunks (for example a missing volume mount, a file removed after the scan, or missing read permission), so the statistics cover only part of the data.
