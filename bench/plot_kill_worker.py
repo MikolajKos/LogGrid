@@ -7,10 +7,16 @@ images). A series starts at the first row of a file and after any gap of more
 than WARMUP_GAP_S between consecutive rows, so a file with appended series loses
 each series' cold run.
 
+With --compare, each LABEL=FILE pair becomes one bar of runs without a failure,
+for example the same setup before and after a code change; the label above each
+bar shows how many times faster it is than the first one.
+
 Usage (from the repository root):
     python3 bench/plot_kill_worker.py out.svg results1.csv [results2.csv ...]
+    python3 bench/plot_kill_worker.py out.svg --compare "before=a.csv" "after=b.csv"
 """
 
+import argparse
 import csv
 import datetime
 import statistics
@@ -32,19 +38,26 @@ SCENARIOS = [("", "no failure"), ("0.75", "kill after 75%"),
 WARMUP_GAP_S = 120
 
 
+def warm_rows(path):
+    """Rows of one CSV file without the first run of each series."""
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    previous = None
+    for r in rows:
+        stamp = datetime.datetime.fromisoformat(r["timestamp"])
+        warm_up = previous is None or (stamp - previous).total_seconds() > WARMUP_GAP_S
+        previous = stamp
+        if not warm_up:
+            yield r
+
+
 def load_runs(paths):
     """Times per scenario, the first PASS row for the subtitle, and the count of skipped non-PASS runs."""
     times = {key: [] for key, _ in SCENARIOS}
     meta, skipped = None, 0
     for path in paths:
-        with open(path, newline="") as f:
-            rows = list(csv.DictReader(f))
-        previous = None
-        for r in rows:
-            stamp = datetime.datetime.fromisoformat(r["timestamp"])
-            warm_up = previous is None or (stamp - previous).total_seconds() > WARMUP_GAP_S
-            previous = stamp
-            if warm_up or r["kill_at"] not in times:
+        for r in warm_rows(path):
+            if r["kill_at"] not in times:
                 continue
             if r["ok"] != "PASS":
                 skipped += 1
@@ -52,6 +65,25 @@ def load_runs(paths):
             times[r["kill_at"]].append(float(r["time_s"]))
             meta = meta or r
     return times, meta, skipped
+
+
+def load_compare(pairs):
+    """(label, times, commit) per LABEL=FILE pair, using runs without a failure only."""
+    columns, meta, skipped = [], None, 0
+    for pair in pairs:
+        label, path = pair.split("=", 1)
+        times, commits = [], set()
+        for r in warm_rows(path):
+            if r["kill_at"]:
+                continue
+            if r["ok"] != "PASS":
+                skipped += 1
+                continue
+            times.append(float(r["time_s"]))
+            commits.add(r["commit"])
+            meta = meta or r
+        columns.append((label, times, ", ".join(sorted(commits))))
+    return columns, meta, skipped
 
 
 def axis_step(value):
@@ -62,25 +94,26 @@ def axis_step(value):
     return 100
 
 
-def render(times, meta, skipped):
+def render(columns, meta, skipped, title, scenario, compare):
+    """columns: (label, times, note) per bar; note is an extra muted line under the label."""
     width, height = 820, 460
     left, right, top, bottom = 64, 24, 96, 64
     plot_w, plot_h = width - left - right, height - top - bottom
     highest = max(statistics.mean(v) + (statistics.stdev(v) if len(v) > 1 else 0)
-                  for v in times.values() if v)
+                  for _, v, _ in columns if v)
     step = axis_step(highest)
     y_max = step * (int(highest / step) + 1)
 
     def y(value):
         return top + plot_h * (1 - value / y_max)
 
-    col_w = plot_w / len(SCENARIOS)
+    col_w = plot_w / len(columns)
     bar_w = 56
-    total = sum(len(v) for v in times.values())
+    total = sum(len(v) for _, v, _ in columns)
 
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
            f'width="{width}" height="{height}" role="img" '
-           f'aria-label="{escape(meta["dataset"])} processing time by the moment a Worker is killed">']
+           f'aria-label="{escape(title)}, {escape(meta["dataset"])}">']
     styles = []
     for mode, c in COLORS.items():
         rule = (":root" if mode == "light" else "@media (prefers-color-scheme: dark) { :root")
@@ -99,14 +132,13 @@ def render(times, meta, skipped):
     out.append(f'<rect width="{width}" height="{height}" fill="var(--surface)"/>')
 
     # Title and conditions
-    out.append(f'<text x="{left}" y="34" font-size="18" font-weight="600">'
-               f'Processing time with a Worker failure (kill -9)</text>')
+    out.append(f'<text x="{left}" y="34" font-size="18" font-weight="600">{escape(title)}</text>')
     runs = (f"{total} runs, all matching the reference" if not skipped
             else f"{total} runs matching the reference, {skipped} other runs left out")
     out.append(f'<text x="{left}" y="58" font-size="13" class="muted">'
                f'{escape(meta["dataset"])}, {meta["size_mb"]} MB, {meta["workers"]} Workers × '
                f'{float(meta["worker_cpus"]):g} CPU × {meta["worker_threads"]} threads, '
-               f'commit {meta["commit"]}, {runs}</text>')
+               f'{scenario}{runs}</text>')
     out.append(f'<text x="{left}" y="76" font-size="13" class="muted">'
                f'Bar: mean, whiskers: ± one standard deviation; the first run of each series is left out</text>')
 
@@ -118,9 +150,8 @@ def render(times, meta, skipped):
                    f'text-anchor="end">{v:g} s</text>')
         v += step
 
-    baseline_mean = statistics.mean(times[""]) if times[""] else None
-    for i, (key, label) in enumerate(SCENARIOS):
-        values = times[key]
+    baseline_mean = statistics.mean(columns[0][1]) if columns[0][1] else None
+    for i, (label, values, note) in enumerate(columns):
         if not values:
             continue
         cx = left + col_w * (i + 0.5)
@@ -141,31 +172,53 @@ def render(times, meta, skipped):
                    f'<line x1="{cx:.1f}" x2="{cx:.1f}" y1="{hi:.1f}" y2="{lo:.1f}"/>'
                    f'<line x1="{cx - cap:.1f}" x2="{cx + cap:.1f}" y1="{hi:.1f}" y2="{hi:.1f}"/>'
                    f'<line x1="{cx - cap:.1f}" x2="{cx + cap:.1f}" y1="{lo:.1f}" y2="{lo:.1f}"/></g>')
-        # Direct label: mean and the change against the run without a failure
-        change = "" if key == "" or baseline_mean is None else f" (+{(mean / baseline_mean - 1) * 100:.0f}%)"
+        # Direct label: mean and the change against the first column
+        if i == 0 or baseline_mean is None:
+            change = ""
+        elif compare:
+            change = f" ({baseline_mean / mean:.1f}× faster)" if mean < baseline_mean \
+                else f" ({mean / baseline_mean:.1f}× slower)"
+        else:
+            change = f" (+{(mean / baseline_mean - 1) * 100:.0f}%)"
         label_y = y(mean + sd) - 12  # above the error bar
         out.append(f'<text x="{cx:.1f}" y="{label_y:.1f}" font-size="13" font-weight="600" '
                    f'text-anchor="middle">{mean:.2f} s{change}</text>')
         out.append(f'<text x="{cx:.1f}" y="{height - bottom + 22}" font-size="13" '
                    f'text-anchor="middle">{escape(label)}</text>')
         out.append(f'<text x="{cx:.1f}" y="{height - bottom + 40}" font-size="12" class="muted" '
-                   f'text-anchor="middle">n = {len(values)}, σ = {sd:.2f} s</text>')
+                   f'text-anchor="middle">n = {len(values)}, σ = {sd:.2f} s{escape(note)}</text>')
 
     out.append("</svg>")
     return "\n".join(out)
 
 
 def main():
-    if len(sys.argv) < 3:
-        sys.exit("usage: python3 bench/plot_kill_worker.py out.svg results.csv [more.csv ...]")
-    times, meta, skipped = load_runs(sys.argv[2:])
+    parser = argparse.ArgumentParser(description="Bar chart of kill_worker.py session times")
+    parser.add_argument("out", help="output SVG file")
+    parser.add_argument("files", nargs="*", help="CSV files of one setup (one bar per kill scenario)")
+    parser.add_argument("--compare", nargs="+", metavar="LABEL=FILE",
+                        help="one bar per file, runs without a failure only")
+    args = parser.parse_args()
+    if bool(args.files) == bool(args.compare):
+        parser.error("give either CSV files or --compare LABEL=FILE pairs")
+
+    if args.compare:
+        columns, meta, skipped = load_compare(args.compare)
+        columns = [(label, times, f", commit {commit}") for label, times, commit in columns]
+        title = "Processing time without a failure"
+        scenario = ""
+    else:
+        times, meta, skipped = load_runs(args.files)
+        columns = [(label, times[key], "") for key, label in SCENARIOS]
+        title = "Processing time with a Worker failure (kill -9)"
+        scenario = f"commit {meta['commit']}, " if meta else ""
     if meta is None:
         sys.exit("no PASS runs in the given files")
-    with open(sys.argv[1], "w") as f:
-        f.write(render(times, meta, skipped))
-    for key, label in SCENARIOS:
-        if times[key]:
-            print(f"{label}: n={len(times[key])} mean={statistics.mean(times[key]):.3f} s")
+    with open(args.out, "w") as f:
+        f.write(render(columns, meta, skipped, title, scenario, bool(args.compare)))
+    for label, times, _ in columns:
+        if times:
+            print(f"{label}: n={len(times)} mean={statistics.mean(times):.3f} s")
 
 
 if __name__ == "__main__":

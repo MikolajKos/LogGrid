@@ -1,66 +1,53 @@
-# Wyniki pomiarów
+# Benchmark results
 
-Każdy eksperyment ma własny katalog. Wiersz w pliku CSV to jeden przebieg `bench/kill_worker.py`, z commitem, zbiorem danych i konfiguracją. Pomiary do 1.12.2026 (rano) pochodzą z laptopa (AMD Ryzen AI 9 HX 370, WSL2, Docker Desktop), późniejsze z desktopa z Linuksem (Intel i5 10. gen., 16 GB RAM, dane na SATA SSD). Liczby służą do porównań względnych w obrębie jednej maszyny; wyników z różnych maszyn nie porównuj ze sobą.
+Each experiment has its own directory. A row in a CSV file is one run of `bench/kill_worker.py`, with the commit, the data set and the configuration. Measurements up to the morning of 2026-12-01 come from a laptop (AMD Ryzen AI 9 HX 370, WSL2, Docker Desktop), later ones from a Linux desktop (Intel Core i5, 10th gen, 16 GB RAM, data on a SATA SSD). The numbers are for relative comparisons on one machine; do not compare results from different machines. Earlier laptop measurements before and after the `tellg()` change (directory `2026-12-01_tellg`, together with `after_x8_linux.csv` from Linux without `TCP_NODELAY`) are in the repository history, last in commit `23f2bdd`. They were removed because the laptop measurements cannot be compared with the Linux ones, and `2026-12-01_nodelay` has the same comparison on one machine, in series without failure runs.
 
-| Katalog | Co sprawdzano | Obliczenie i dane | Główny wynik |
+| Directory | What was tested | Computation and data | Main result |
 |---|---|---|---|
-| [`2026-11-10_kill-regex`](2026-11-10_kill-regex/) | Odzyskiwanie zadań po `kill -9` workera | wyszukiwanie regexem, 1,5–1,9 GB logów, wynik porównany z `grep -c` | 73 ważne przebiegi z awarią, wszystkie z pełnym wynikiem. Szczegóły w `raport_2026-11-10.md` |
-| [`2026-11-17_worker-threads`](2026-11-17_worker-threads/) | Wpływ limitu CPU i liczby wątków workera (`LOGGRID_WORKER_THREADS`) | wyszukiwanie regexem, 1,5 GB logów | z limitem 2 CPU awaria jest widoczna w czasie (ok. 12,4 s → 17,7 s); 1 wątek na 2 CPU ok. 1,8× wolniej niż 2 wątki |
-| [`2026-12-01_tellg`](2026-12-01_tellg/) | Statystyki telemetryczne przed i po usunięciu `tellg()` z pętli `FileProcessor` | `count`, `sum`, `min`, `max` kanału 60 ESA-ADB (`ch60.csv`, 608 MB), porównane z `tools/reference/ref.py` | przed zmianą: 2,85 s bez awarii, +11/35/59% przy zabiciu po 75/50/25% chunków; `tellg()` z `lseek` ok. 21% próbek profilu |
-| [`2026-12-01_nodelay`](2026-12-01_nodelay/) | Wpływ `TCP_NODELAY` i zmiany `tellg()` na Linuksie | statystyki telemetryczne, `ch60x8.csv` (4965 MB), porównane z referencją | z `TCP_NODELAY` i bez `tellg()`: 2,35 s; bez `TCP_NODELAY` czas dwumodalny (4,1–4,3 s lub 25,6–26,8 s); stary odczyt `tellg()` z `TCP_NODELAY`: 7,99 s |
+| [`2026-11-10_kill-regex`](2026-11-10_kill-regex/) | Task recovery after `kill -9` of a Worker | regex search, 1.5–1.9 GB of logs, result compared with `grep -c` | 73 valid runs with a failure; in all of them every chunk was done and the match count equalled `grep -c`. Details in `raport_2026-11-10.md` (in Polish) |
+| [`2026-11-17_worker-threads`](2026-11-17_worker-threads/) | Effect of the CPU limit and the Worker thread count (`LOGGRID_WORKER_THREADS`) | regex search, 1.5 GB of logs | with a 2-CPU limit the failure shows in the time (about 12.4 s → 17.7 s); 1 thread on 2 CPUs about 1.8× slower than 2 threads |
+| [`2026-12-01_nodelay`](2026-12-01_nodelay/) | Effect of `TCP_NODELAY` and of the `tellg()` change on Linux | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | with `TCP_NODELAY` and without `tellg()`: 2.35 s; without `TCP_NODELAY` the time is bimodal (4.1–4.3 s or 25.6–26.8 s); old `tellg()` read with `TCP_NODELAY`: 7.99 s |
 
 ## 2026-11-10_kill-regex
 
-| Plik | Konfiguracja |
+| File | Configuration |
 |---|---|
-| `kill_unoptimized.csv` | obrazy bez optymalizacji, 1,5 GB, 2 workery, zabicie po 5–95% chunków |
-| `kill_O3_trial.csv` | pierwszy przebieg z obrazami w trybie Release |
-| `kill_O3_series1.csv`, `kill_O3_series2.csv` | obrazy w trybie Release, 1,9 GB, 2 workery, zabicie po 5–95% chunków |
-| `kill_O3_workers_cpus.csv` | różna liczba workerów i limit CPU |
-| `raport_2026-11-10.md` | raport dla promotora |
+| `kill_unoptimized.csv` | images without optimization, 1.5 GB, 2 Workers, kill after 5–95% of chunks |
+| `kill_O3_trial.csv` | first run with Release images |
+| `kill_O3_series1.csv`, `kill_O3_series2.csv` | Release images, 1.9 GB, 2 Workers, kill after 5–95% of chunks |
+| `kill_O3_workers_cpus.csv` | different Worker counts and CPU limits |
+| `raport_2026-11-10.md` | report for the supervisor (in Polish) |
 
 ## 2026-11-17_worker-threads
 
-Dwa workery, zbiór `killtest` (1,5 GB).
+Two Workers, data set `killtest` (1.5 GB).
 
-| Plik | Limit CPU | Wątki na workera |
+| File | CPU limit | Threads per Worker |
 |---|---|---|
-| `trial_2cpu_2threads.csv` | 2 | 2 (próba z 15.11) |
-| `no_limit_auto_threads.csv` | brak | auto (23) |
-| `2cpu_2threads.csv` | 2 | 2; jeden wiersz ERROR: brak sieci przy budowaniu obrazu |
+| `trial_2cpu_2threads.csv` | 2 | 2 (trial from 2026-11-15) |
+| `no_limit_auto_threads.csv` | none | auto (23) |
+| `2cpu_2threads.csv` | 2 | 2; one ERROR row: no network while building the image |
 | `2cpu_1thread.csv` | 2 | 1 |
 | `2cpu_4threads.csv` | 2 | 4 |
 
-## 2026-12-01_tellg
-
-Dwa workery × 2 CPU × 2 wątki, `ch60.csv`. Pierwszy przebieg każdej serii (`before_series1.csv`, `before_series2.csv`) to rozgrzewka i nie wchodzi do średnich.
-
-| Plik | Zawartość |
-|---|---|
-| `before_timing.csv` | przebiegi bez awarii, przed zmianą |
-| `before_series1.csv`, `before_series2.csv` | po 5 powtórzeń: bez awarii i zabicie po 25/50/75% chunków, przed zmianą |
-| `kill_worker_before.svg` | średni czas ± odchylenie standardowe (`bench/plot_kill_worker.py`) |
-| `perf_before.txt`, `.svg`, `.png` | profil `profile_chunk` przed zmianą (`bench/plot_profile.py`); `perf_before.data` nie jest w repo |
-| `after_x8_linux.csv` | po zmianie, desktop z Linuksem, `ch60x8.csv`, bez `TCP_NODELAY`: bez awarii i zabicie po 25/50/75% chunków; czasy dwumodalne, wyjaśnienie w `2026-12-01_nodelay` |
-
-Pliki `before_*` i `perf_before.*` pochodzą z laptopa i nie są porównywalne z `after_x8_linux.csv` z desktopu. Porównanie przed i po zmianie `tellg()` na jednej maszynie jest w `2026-12-01_nodelay`.
-
 ## 2026-12-01_nodelay
 
-Desktop z Linuksem, `ch60x8.csv` (4965 MB, 117 115 280 rekordów), 2 workery × 2 CPU × 2 wątki. W każdej serii pierwszy przebieg (dane spoza pamięci podręcznej) jest odrzucony, zostaje 10.
+Linux desktop, `ch60x8.csv` (4965 MB, 117,115,280 records), 2 Workers × 2 CPUs × 2 threads. In each series the first run (data not yet in the page cache) is left out, which leaves 10.
 
-| Plik | Odczyt | `TCP_NODELAY` | Commit | Czas bez awarii |
+| File | Read | `TCP_NODELAY` | Commit | Time without a failure |
 |---|---|---|---|---|
-| `no_nodelay_no_kill_x8_linux.csv` | pozycja liczona | nie | `aac5a2f` | 4,1–4,3 s (6×) lub 25,6–26,8 s (4×) |
-| `before_tellg_no_kill_x8_linux.csv` | `tellg()` po każdej linii | tak | `ce61487`* | 7,99 s ± 0,07 s |
-| `after_tellg_no_kill_x8_linux.csv` | pozycja liczona | tak | `dda080d` | 2,35 s ± 0,04 s |
+| `no_nodelay_no_kill_x8_linux.csv` | position tracked | no | `aac5a2f` | 4.1–4.3 s (6×) or 25.6–26.8 s (4×) |
+| `before_tellg_no_kill_x8_linux.csv` | `tellg()` per line | yes | `ce61487`* | 7.99 s ± 0.07 s |
+| `after_tellg_no_kill_x8_linux.csv` | position tracked | yes | `dda080d` | 2.35 s ± 0.04 s |
 
-\* Gałąź tymczasowa: commit sprzed zmiany `tellg()` z dołożonym `TCP_NODELAY`; nie ma go w historii `main`.
+\* Temporary branch: the commit before the `tellg()` change with `TCP_NODELAY` added; it is not in the `main` history.
 
-Bez `TCP_NODELAY` czas sesji jest dwumodalny, więc średnia nie ma sensu; podane są oba zakresy z liczbą przebiegów. `TCP_NODELAY` usuwa tryb wolny (odchylenie standardowe z 11,5 s do 0,04 s) i skraca też tryb szybki z ok. 4,2 s do 2,35 s.
+Without `TCP_NODELAY` the session time is bimodal, so a mean is meaningless; both ranges are given with their run counts. `TCP_NODELAY` removes the slow mode (standard deviation from 11.5 s to 0.04 s) and also shortens the fast mode from about 4.2 s to 2.35 s.
 
-| Plik | Zawartość |
+| File | Contents |
 |---|---|
-| `kill_x8_linux.csv` | 2 serie, `dda080d`: bez awarii i zabicie workera po 25/50/75% chunków; z awarią 3,79 / 3,24 / 2,78 s (n = 10 każdy) |
-| `profile_chunk_before.txt`, `profile_chunk_after.txt` | czas jednego wątku (`profile_chunk`, build RelWithDebInfo) przed i po zmianie `tellg()`: 24,59 s → 9,16 s (ok. 2,7×) |
-| `perf_before_linux.svg`, `perf_after_linux.svg` | profil `perf` w jednym wątku: `tellg()` z `lseek` 56% próbek przed zmianą, 0% po (`bench/plot_profile.py`); pliki `perf.data` nie są w repo |
+| `kill_x8_linux.csv` | 2 series, `dda080d`: no failure and a Worker killed after 25/50/75% of chunks; with a failure 3.79 / 3.24 / 2.78 s (n = 10 each) |
+| `kill_worker_nodelay.svg` | chart of `kill_x8_linux.csv`: mean time ± one standard deviation, first run of each series left out (`bench/plot_kill_worker.py`) |
+| `tellg_before_after.svg` | bars from `before_tellg_no_kill_x8_linux.csv` and `after_tellg_no_kill_x8_linux.csv`: 7.99 s → 2.35 s, about 3.4× (`bench/plot_kill_worker.py --compare`) |
+| `profile_chunk_before.txt`, `profile_chunk_after.txt` | single-thread time (`profile_chunk`, RelWithDebInfo build) before and after the `tellg()` change: 24.59 s → 9.16 s (about 2.7×) |
+| `perf_before_linux.svg`, `perf_after_linux.svg` | single-thread `perf` profile: `tellg()` with `lseek` 56% of samples before the change, 0% after (`bench/plot_profile.py`); the `perf.data` files are not in the repository |
