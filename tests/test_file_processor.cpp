@@ -77,6 +77,25 @@ TEST(FileProcessorTest, EveryLineCountedOnceForAnySplit) {
     std::filesystem::remove(kTestFile);
 }
 
+// Same with CRLF line endings: the read position must count the '\r' that is
+// removed before parsing, or a chunk reads lines that belong to the next one
+TEST(FileProcessorTest, EveryCrlfLineCountedOnceForAnySplit) {
+    const std::string crlfLines = "1,0,c,0.1\r\n2,0,c,0.2\r\n3,0,c,0.3\r\n";   // 11 bytes per line
+    WriteTestFile(crlfLines);
+    const uint64_t size = crlfLines.size();
+
+    for (uint64_t split = 1; split < size; ++split) {
+        auto first = FileProcessor::ProcessChunk(MakeTask(kTestFile, 0, split));
+        auto second = FileProcessor::ProcessChunk(MakeTask(kTestFile, split, size));
+
+        EXPECT_EQ(first.stats.count + second.stats.count, 3u) << "split at byte " << split;
+        EXPECT_EQ(first.stats.sum + second.stats.sum, 6 * kTenth) << "split at byte " << split;
+        EXPECT_EQ(first.stats.errors + second.stats.errors, 0u) << "split at byte " << split;
+    }
+
+    std::filesystem::remove(kTestFile);
+}
+
 // =====================================================================
 
 struct FileTestCase {
