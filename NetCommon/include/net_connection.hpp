@@ -37,6 +37,10 @@ namespace olc
                 if (m_nOwnerType == owner::server) {
                     if (m_socket.is_open()) {
                         id = uid;
+                        std::error_code optEc;
+                        m_socket.set_option(asio::ip::tcp::no_delay(true), optEc);
+                        if (optEc)
+                            std::cout << "[" << id << "] Failed to set TCP_NODELAY: " << optEc.message() << "\n";
                         ReadHeader();
                     }
                 }
@@ -48,6 +52,10 @@ namespace olc
                     [this, self = this->shared_from_this(), funcHandler](std::error_code ec, asio::ip::tcp::endpoint endpoint) {
                         if (!ec) {
                             // Success
+                            std::error_code optEc;
+                            m_socket.set_option(asio::ip::tcp::no_delay(true), optEc);
+                            if (optEc)
+                                std::cout << "[" << id << "] Failed to set TCP_NODELAY: " << optEc.message() << "\n";
                             ReadHeader();
                             funcHandler(true);
                         }
