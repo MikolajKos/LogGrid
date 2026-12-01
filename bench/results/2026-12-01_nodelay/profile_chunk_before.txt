@@ -1,0 +1,10 @@
+file:          /data/logs/ch60x8.csv (5206372296 B)
+chunks:        994 x 5 MiB, repeat 1
+time:          24.5878 s
+throughput:    201.937 MiB/s (one thread)
+count:         117115280
+errors:        0
+failed chunks: 0
+sum_scaled:    843787235495168240
+min_scaled:    108278130
+max_scaled:    9382211000

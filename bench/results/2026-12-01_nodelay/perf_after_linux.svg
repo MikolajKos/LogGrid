@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 454" width="820" height="454" role="img" aria-label="After the tellg() change (Linux desktop)">
+<style>
+      :root { --surface: #ffffff; --text: #191919; --muted: #666666; --hi: #257de0; --lo: #b3b3b3; }
+      @media (prefers-color-scheme: dark) {
+        :root { --surface: #191919; --text: #efefef; --muted: #9c9c9c; --hi: #338ced; --lo: #5c5c5c; } }
+      text { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; fill: var(--text); }
+      .muted { fill: var(--muted); }
+    </style>
+<rect width="820" height="454" fill="var(--surface)"/>
+<text x="24" y="34" font-size="18" font-weight="600">After the tellg() change (Linux desktop)</text>
+<text x="24" y="58" font-size="13" class="muted">Share of perf samples (self time), RelWithDebInfo build, ch60x8.csv in one thread</text>
+<text x="368" y="113" font-size="13" text-anchor="end">Value parser (ParseScaledValue, ParseDigits)</text>
+<rect x="380" y="98" width="350.0" height="22" rx="4" fill="var(--lo)"><title>Value parser (ParseScaledValue, ParseDigits): 31.9%</title></rect>
+<text x="738.0" y="114" font-size="13" font-weight="600">31.9%</text>
+<text x="368" y="159" font-size="13" text-anchor="end">libc (memchr, memory copies)</text>
+<rect x="380" y="144" width="274.0" height="22" rx="4" fill="var(--lo)"><title>libc (memchr, memory copies): 25.0%</title></rect>
+<text x="662.0" y="160" font-size="13" font-weight="600">25.0%</text>
+<text x="368" y="205" font-size="13" text-anchor="end">ProcessChunk (inlined ParseLine, GetField)</text>
+<rect x="380" y="190" width="252.4" height="22" rx="4" fill="var(--lo)"><title>ProcessChunk (inlined ParseLine, GetField): 23.0%</title></rect>
+<text x="640.4" y="206" font-size="13" font-weight="600">23.0%</text>
+<text x="368" y="251" font-size="13" text-anchor="end">std::getline and copying into std::string</text>
+<rect x="380" y="236" width="140.9" height="22" rx="4" fill="var(--lo)"><title>std::getline and copying into std::string: 12.9%</title></rect>
+<text x="528.9" y="252" font-size="13" font-weight="600">12.9%</text>
+<text x="368" y="297" font-size="13" text-anchor="end">Kernel: reading the file (read)</text>
+<rect x="380" y="282" width="69.4" height="22" rx="4" fill="var(--lo)"><title>Kernel: reading the file (read): 6.3%</title></rect>
+<text x="457.4" y="298" font-size="13" font-weight="600">6.3%</text>
+<text x="368" y="343" font-size="13" text-anchor="end">tellg() with the lseek system call</text>
+<rect x="380" y="328" width="1.0" height="22" rx="4" fill="var(--hi)"><title>tellg() with the lseek system call: 0.0%</title></rect>
+<text x="389.0" y="344" font-size="13" font-weight="600">0.0%</text>
+<text x="368" y="389" font-size="13" text-anchor="end">other</text>
+<rect x="380" y="374" width="9.2" height="22" rx="4" fill="var(--lo)"><title>other: 0.8%</title></rect>
+<text x="397.2" y="390" font-size="13" font-weight="600">0.8%</text>
+</svg>
