@@ -153,6 +153,22 @@ With `--worker-cpus`, the script sets the Worker thread count to the CPU limit r
 
 Run it from the repository root. `--dataset` is a file, or a directory of `*.csv` files without subdirectories, under `/data/logs`. The reference is read from `--reference`, or from `<dataset>.ref.json` next to the data; if that file is missing, older than the data or in an old format, `ref.py` is run and its output saved there. On a fast machine without a CPU limit, a 600 MB dataset is analyzed in under a second, so a Worker often finishes its tasks before `docker kill` takes effect and the run is INVALID; use `--worker-cpus` or a larger dataset for kill runs. These runs measure one local machine; timings are for relative comparisons.
 
+`bench/plot_kill_worker.py` draws the mean session time ± standard deviation per scenario from one or more result CSV files (`python3 bench/plot_kill_worker.py out.svg results.csv ...`).
+
+### Profiling the read and parse loop
+
+`profile_chunk` runs `FileProcessor::ProcessChunk` over a whole file in one thread, split into chunks the way the Master does, without the cluster, Docker or the network. It prints the time, the single-thread throughput and the merged statistics, which can be compared with `tools/reference/ref.py`.
+
+```bash
+# Optimized build with debug symbols, so a profiler sees function names
+cmake -B build-prof -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build-prof --target profile_chunk
+./build-prof/bench/profile_chunk /data/logs/ch60.csv            # [chunk_mb] [repeat] are optional
+
+# Profile with perf (on WSL2: sudo apt install linux-tools-generic)
+perf record -g ./build-prof/bench/profile_chunk /data/logs/ch60.csv
+perf report
+```
+
 ---
 
 ## HTTP API Reference
@@ -263,8 +279,10 @@ Run it from the repository root. `--dataset` is a file, or a directory of `*.csv
 .
 ├── CMakeLists.txt
 ├── bench
-│   ├── kill_worker.py               # kill -9 recovery check on the Compose cluster
-│   └── results/                     # CSV results and reports
+│   ├── kill_worker.py               # Benchmark and kill -9 check against the reference program
+│   ├── plot_kill_worker.py          # Chart of session times from result CSV files
+│   ├── profile_chunk.cpp            # Single-threaded FileProcessor run for profiling
+│   └── results/                     # CSV results, charts and reports
 ├── docker-compose.yml
 ├── Dockerfile
 ├── NetClient                        # Worker node

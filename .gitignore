@@ -81,3 +81,8 @@ architecture_decisions.md
 # Python
 __pycache__/
 .venv/
+
+# perf profiles (binary, tied to one build)
+perf.data
+perf.data.old
+*.data

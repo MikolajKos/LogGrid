@@ -1,0 +1,73 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 11K of event 'cycles:Pu'
+# Event count (approx.): 5595016885
+#
+# Overhead  Symbol                                                                                                                                                                                                                                                                    IPC   [IPC Coverage]
+# ........  ........................................................................................................................................................................................................................................................................  ....................
+#
+    15.38%  [.] FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)                                                                                                                                                                                                            -      -            
+    14.12%  [.] TelemetryParser::ParseScaledValue(std::basic_string_view<char, std::char_traits<char> >, int)                                                                                                                                                                         -      -            
+    11.41%  [.] TelemetryParser::ParseDigits(std::basic_string_view<char, std::char_traits<char> >)                                                                                                                                                                                   -      -            
+    10.36%  [.] std::basic_istream<char, std::char_traits<char> >& std::getline<char, std::char_traits<char>, std::allocator<char> >(std::basic_istream<char, std::char_traits<char> >&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >&, char)      -      -            
+            |          
+             --7.41%--FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+
+     6.56%  [.] std::istream::tellg()                                                                                                                                                                                                                                                 -      -            
+            |          
+             --6.10%--FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+
+     4.48%  [.] std::istream::sentry::sentry(std::istream&, bool)                                                                                                                                                                                                                     -      -            
+            |          
+            |--1.69%--std::istream::tellg()
+            |          FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+            |          
+            |--1.63%--FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+            |          
+             --1.17%--std::basic_istream<char, std::char_traits<char> >& std::getline<char, std::char_traits<char>, std::allocator<char> >(std::basic_istream<char, std::char_traits<char> >&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >&, char)
+                       FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+
+     4.47%  [.] 0x0000000000198404                                                                                                                                                                                                                                                    -      -            
+            |          
+             --2.42%--FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+
+     3.54%  [.] 0x000000000019842f                                                                                                                                                                                                                                                    -      -            
+     2.85%  [.] 0x0000000000198427                                                                                                                                                                                                                                                    -      -            
+     2.42%  [.] 0x0000000000198400                                                                                                                                                                                                                                                    -      -            
+     2.08%  [.] std::basic_filebuf<char, std::char_traits<char> >::seekoff(long, std::_Ios_Seekdir, std::_Ios_Openmode)                                                                                                                                                               -      -            
+            |          
+             --1.82%--std::istream::tellg()
+                       FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+
+     1.73%  [.] memchr@plt                                                                                                                                                                                                                                                            -      -            
+     1.54%  [.] 0x000000000019840f                                                                                                                                                                                                                                                    -      -            
+     1.46%  [.] 0x00000000001984a4                                                                                                                                                                                                                                                    -      -            
+            |
+            ---FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+
+     1.22%  [.] std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::_M_append(char const*, unsigned long)                                                                                                                                                -      -            
+     1.16%  [k] 0xffffffff85003842                                                                                                                                                                                                                                                    -      -            
+            |
+            ---0xffffffff860785aa
+               0xffffffff86200134
+               llseek
+               std::istream::tellg()
+               FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+
+     1.03%  [k] 0xffffffff8544a927                                                                                                                                                                                                                                                    -      -            
+            |
+            ---0xffffffff850050ce
+               0xffffffff860785aa
+               0xffffffff86200134
+               llseek
+               std::istream::tellg()
+               FileProcessor::ProcessChunk(LogSystem::TaskPayload const&)
+
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#
