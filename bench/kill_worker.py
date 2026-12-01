@@ -1,21 +1,26 @@
-"""Kill -9 verification for LogGrid task recovery.
+"""Benchmark and kill -9 check for LogGrid telemetry statistics.
 
-Runs the docker compose cluster (master + N workers), starts a search and kills
-K workers with SIGKILL once a given fraction of chunks is done. Each run checks
-that the session still finishes and that totalMatches equals `grep -c`.
+Runs the docker compose cluster (master + N workers), analyzes a telemetry
+dataset from /data/logs and, optionally, kills K workers with SIGKILL once a
+given fraction of chunks is done. Each run compares the statistics returned by
+the master with the reference program (tools/reference/ref.py): count, errors,
+sumScaled, minScaled and maxScaled must be equal, failedChunks must be 0 and
+the sum must not overflow. Each run's time is recorded, so runs without a kill
+also serve as throughput measurements.
 
-This is a correctness check, not a performance benchmark: chunk size comes from
-the master build and timings come from one local machine.
-
-Verdicts: PASS, FAIL (wrong count, hung session or the master failed after the
-search started), INVALID (the kill did not test recovery) and ERROR (the
-cluster could not be started, so the run tested nothing).
+Verdicts: PASS, FAIL (statistics differ from the reference, hung session or the
+master failed after the search started), INVALID (the kill did not test
+recovery) and ERROR (the cluster could not be started, so the run tested nothing).
 
 Usage (from the repository root):
-    python3 bench/kill_worker.py                     # baseline + kills at 25/50/75%
-    python3 bench/kill_worker.py --kill-at 0.5 --repeat 3
-    python3 bench/kill_worker.py --workers 2 4 --kill-count 1 --worker-cpus 2
-    python3 bench/kill_worker.py --worker-cpus 2 --worker-threads 4   # 4 threads on 2 CPUs
+    python3 bench/kill_worker.py --dataset ch60.csv                  # baseline + kills at 25/50/75%
+    python3 bench/kill_worker.py --dataset ch60.csv --kill-at --repeat 5   # timing runs only
+    python3 bench/kill_worker.py --dataset ch60.csv --workers 2 4 --kill-count 1 --worker-cpus 2
+    python3 bench/kill_worker.py --dataset ch60.csv --reference ch60.ref.json
+
+The reference is read from --reference, or from <dataset>.ref.json next to the
+data. If that file is missing or older than the data, ref.py is run and its
+output is saved there.
 
 Results go to bench/results/kill_worker_<date>-<time>.csv, one file per series
 (or to the file given with --csv).
@@ -28,15 +33,26 @@ import json
 import math
 import os
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 MASTER = "http://localhost:8080"
-PRINTER = "http://localhost:8081"   # Crazy Printer API (separate project)
-DATA_ROOT = Path("/data/logs")      # mounted into the master and workers
-KEYWORD = "ERROR"
+DATA_ROOT = Path("/data/logs")      # mounted into the master and workers as /app/data
+REPO_ROOT = Path(__file__).resolve().parent.parent
+REF_SCRIPT = REPO_ROOT / "tools" / "reference" / "ref.py"
+
+# Fields of the reference JSON and of the status API's "stats" object that must be equal
+COMPARED_FIELDS = [
+    ("count", "count"),
+    ("errors", "errors"),
+    ("scale", "scale"),
+    ("sum_scaled", "sumScaled"),
+    ("min_scaled", "minScaled"),
+    ("max_scaled", "maxScaled"),
+]
 
 
 class SessionHung(Exception):
@@ -65,7 +81,8 @@ def run(params):
         res = subprocess.run(params, capture_output=True, text=True, check=True)
         return res.stdout
     except subprocess.CalledProcessError as e:
-        print("Error occurred:", e.stderr)
+        # Docker Desktop's WSL shim prints its errors on stdout, so show both streams
+        print("Error occurred:", (e.stderr or "") + (e.stdout or ""))
         raise
 
 
@@ -113,66 +130,99 @@ def wait_for_done(search_id, url_base, timeout_s):
 
 
 # ---------------------------------------------------------------------------
-# Test data
+# Test data and reference
 # ---------------------------------------------------------------------------
 
+def dataset_path(dataset):
+    return DATA_ROOT / dataset
+
+
 def dataset_files(dataset):
-    """All regular files under the dataset directory, like the master's recursive scan."""
-    return [f for f in (DATA_ROOT / dataset).rglob("*") if f.is_file()]
-
-
-def ensure_dataset(dataset, file_count, lines_per_file, timeout_s):
-    """Generates the dataset with Crazy Printer unless it already exists.
-
-    An existing directory is used as it is. The file count and size go into
-    every CSV row, so a smaller, interrupted dataset is visible in the results.
-    """
-    data_dir = DATA_ROOT / dataset
-    if data_dir.is_dir() and dataset_files(dataset):
-        print(f"Using existing data in {data_dir} ({len(dataset_files(dataset))} files)")
-        return
-
-    print(f"Generating {file_count} x {lines_per_file} lines into {data_dir} ...")
-    try:
-        job = post_json(f"{PRINTER}/api/printer/start", {
-            "outputDir": dataset,
-            "fileCount": file_count,
-            "linesPerFile": lines_per_file,
-            "producerThreads": 4,
-            "consumerThreads": 4,
-        })
-    except urllib.error.URLError as e:
-        raise SystemExit(f"Crazy Printer is not reachable at {PRINTER} ({e}). "
-                         "Start it with `docker compose up -d` in the crazy-printer-api repo.")
-
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        status = get_json(f"{PRINTER}/api/printer/status/{job['jobId']}")
-        if status["status"] == "done":
-            return
-        if status["status"] != "running":
-            raise SystemExit(f"Data generation failed: status {status['status']!r}")
-        time.sleep(1)
-
-    raise TimeoutError("Data generation did not finish")
-
-
-def reference_count(dataset):
-    """Number of lines containing KEYWORD, counted by grep (the reference).
-
-    grep -r reads every file separately, so files are never joined across a
-    missing trailing newline, and it covers subdirectories like the master.
-    """
-    res = subprocess.run(["grep", "-r", "-c", "--", KEYWORD, str(DATA_ROOT / dataset)],
-                         capture_output=True, text=True)
-    if res.returncode > 1:          # 1 only means "no match in any file"
-        raise SystemExit(f"grep failed: {res.stderr}")
-    # One "path:count" line per file; rsplit keeps paths that contain ':'
-    return sum(int(line.rsplit(":", 1)[1]) for line in res.stdout.splitlines())
+    """All regular files of the dataset, like the master's recursive scan."""
+    path = dataset_path(dataset)
+    if path.is_file():
+        return [path]
+    return [f for f in path.rglob("*") if f.is_file()]
 
 
 def dataset_size_mb(dataset):
     return sum(f.stat().st_size for f in dataset_files(dataset)) / 1024**2
+
+
+def check_dataset(dataset):
+    """Stops the script unless LogGrid and ref.py would read the same files.
+
+    The master scans a directory recursively and reads every regular file, while
+    ref.py reads only the *.csv files directly in it. A directory is therefore
+    accepted only if it holds nothing else.
+    """
+    path = dataset_path(dataset)
+    if not path.exists():
+        raise SystemExit(f"Dataset {path} does not exist. Put the data in {DATA_ROOT} "
+                         "(for example with tools/generator/gen.py).")
+    if path.is_dir():
+        files = dataset_files(dataset)
+        if not files:
+            raise SystemExit(f"Dataset directory {path} is empty")
+        other = [f for f in files if f.parent != path or f.suffix != ".csv"]
+        if other:
+            raise SystemExit(f"Dataset directory {path} contains files ref.py does not read "
+                             f"(subdirectories or non-.csv files), e.g. {other[0]}")
+
+
+def load_reference(dataset, reference_arg):
+    """Returns the reference statistics as a dict, from a file or from ref.py.
+
+    Without --reference the result is cached in <dataset>.ref.json and reused
+    while it is newer than every data file.
+    """
+    if reference_arg:
+        with open(reference_arg) as f:
+            reference = json.load(f)
+        if not has_reference_fields(reference):
+            raise SystemExit(f"{reference_arg} lacks the fields of the current ref.py "
+                             f"({', '.join(ref for ref, _ in COMPARED_FIELDS)})")
+        return reference
+
+    cache = dataset_path(dataset.rstrip("/") + ".ref.json")
+    newest_data = max(f.stat().st_mtime for f in dataset_files(dataset))
+    if cache.exists() and cache.stat().st_mtime >= newest_data:
+        with open(cache) as f:
+            reference = json.load(f)
+        if has_reference_fields(reference):
+            print(f"Using cached reference {cache}")
+            return reference
+        print(f"Cached reference {cache} has an old format, computing it again")
+
+    if not REF_SCRIPT.exists():
+        raise SystemExit(f"{REF_SCRIPT} not found; pass --reference with a precomputed JSON file")
+
+    print(f"Computing the reference with {REF_SCRIPT.relative_to(REPO_ROOT)} ...")
+    res = subprocess.run([sys.executable, str(REF_SCRIPT), str(dataset_path(dataset))],
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"ref.py failed: {res.stderr}")
+    reference = json.loads(res.stdout)
+
+    try:
+        cache.write_text(res.stdout)
+        print(f"Saved the reference to {cache}")
+    except OSError as e:
+        print(f"Could not save the reference to {cache}: {e}")
+    return reference
+
+
+def has_reference_fields(reference):
+    """True if the JSON comes from the current ref.py (with the scaled fields)."""
+    return all(ref in reference for ref, _ in COMPARED_FIELDS)
+
+
+def compare_stats(stats, reference):
+    """Names of the fields where LogGrid differs from the reference (empty list = equal).
+
+    minScaled and maxScaled are absent in LogGrid and null in ref.py when count is 0.
+    """
+    return [api for ref, api in COMPARED_FIELDS if stats.get(api) != reference.get(ref)]
 
 
 # ---------------------------------------------------------------------------
@@ -191,19 +241,29 @@ def wait_for_workers(count, timeout_s):
     raise ClusterNotReady(f"Not all {count} workers connected")
 
 
+def count_reclaimed(expected, timeout_s=3):
+    """Number of 'Reclaimed task' lines in the master log, waiting up to timeout_s for `expected`."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        found = run(["docker", "compose", "logs", "master-node"]).count("Reclaimed task")
+        if found >= expected or time.monotonic() >= deadline:
+            return found
+        time.sleep(0.2)
+
+
 def worker_containers():
     """Names of the running worker containers, sorted (loggrid-worker-1, -2, ...)."""
     out = run(["docker", "compose", "ps", "--format", "{{.Name}}", "worker"])
     return sorted(out.split(), key=lambda name: int(name.rsplit("-", 1)[1]))
 
 
-def run_scenario(dataset, kill_at, expected, timeout_s, build, workers, kill_count):
-    """Runs one search on a fresh cluster.
+def run_scenario(dataset, kill_at, reference, timeout_s, build, workers, kill_count):
+    """Runs one analysis on a fresh cluster.
 
     kill_at: fraction of chunks done (0..1) at which `kill_count` workers get
              SIGKILL, or None for a run without a failure.
     """
-    result = {"kill_at": kill_at, "expected": expected, "killed_at_chunk": None,
+    result = {"kill_at": kill_at, "ref_count": reference["count"], "killed_at_chunk": None,
               "workers": workers, "kill_count": kill_count if kill_at is not None else 0}
 
     started = False                 # errors before the search are ERROR, after it FAIL
@@ -214,9 +274,7 @@ def run_scenario(dataset, kill_at, expected, timeout_s, build, workers, kill_cou
         wait_for_workers(workers, 30)
 
         start = time.monotonic()
-        search_id = post_json(f"{MASTER}/api/search",
-                              {"path": dataset, "keyword": KEYWORD,
-                               "outputDir": "bench_kill_worker"})["searchId"]
+        search_id = post_json(f"{MASTER}/api/search", {"path": dataset})["searchId"]
         started = True
 
         if kill_at is not None:
@@ -238,12 +296,18 @@ def run_scenario(dataset, kill_at, expected, timeout_s, build, workers, kill_cou
         remaining = timeout_s - (time.monotonic() - start)
         status = wait_for_done(search_id, f"{MASTER}/api/status", remaining)
         result["time_s"] = time.monotonic() - start
-        result["found"] = status["totalMatches"]
         result["chunks"] = f"{status['chunksDone']}/{status['chunksTotal']}"
 
-        # The master logs this once per lost worker that had tasks in flight
-        logs = run(["docker", "compose", "logs", "master-node"])
-        result["reclaimed"] = logs.count("Reclaimed task")
+        stats = status["stats"]
+        result["count"] = stats["count"]
+        result["errors"] = stats["errors"]
+        result["failed_chunks"] = stats["failedChunks"]
+        result["overflow"] = stats["overflow"]
+        result["mismatch"] = compare_stats(stats, reference)
+
+        # The master logs this once per lost worker that had tasks in flight. Docker may
+        # show the line a moment after the session is Done, so read the logs a few times
+        result["reclaimed"] = count_reclaimed(expected=result["kill_count"])
 
     except ClusterNotReady as e:
         result["error"] = f"setup: {e}"
@@ -255,7 +319,11 @@ def run_scenario(dataset, kill_at, expected, timeout_s, build, workers, kill_cou
         result["error"] = f"{type(e).__name__}: {e}"
         result["setup_error"] = not started
     finally:
-        run(["docker", "compose", "down", "--remove-orphans"])
+        try:
+            run(["docker", "compose", "down", "--remove-orphans"])
+        except subprocess.CalledProcessError:
+            # A failed teardown must not hide the run's error or stop the series
+            result.setdefault("error", "docker compose down failed")
 
     result["ok"] = verdict(result)
     return result
@@ -266,8 +334,12 @@ def verdict(r):
         return f"ERROR ({r['error']})"
     if "error" in r:
         return f"FAIL ({r['error']})"
-    if r["found"] != r["expected"]:
-        return "FAIL (wrong count)"
+    if r["failed_chunks"]:
+        return f"FAIL ({r['failed_chunks']} failed chunks)"
+    if r["overflow"]:
+        return "FAIL (sum overflow)"
+    if r["mismatch"]:
+        return f"FAIL (differs from reference: {', '.join(r['mismatch'])})"
     if r["kill_at"] is not None and r["killed_at_chunk"] is None:
         return "INVALID (finished before kill)"
     if r["kill_at"] is not None and r["reclaimed"] < r["kill_count"]:
@@ -283,24 +355,24 @@ def verdict(r):
 
 def markdown_table(results):
     lines = [
-        "| Workery | Zabite | Moment zabicia | Chunki przy zabiciu | Wykryte awarie | Oczekiwane | Znalezione | Czas sesji [s] | Wynik |",
+        "| Workery | Zabite | Moment zabicia | Chunki przy zabiciu | Wykryte awarie | Wartości (ref) | Wartości | Czas sesji [s] | Wynik |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
         kill = "brak" if r["kill_at"] is None else f"po {r['kill_at']:.0%} chunków"
-        time_s = f"{r['time_s']:.1f}" if "time_s" in r else "-"
+        time_s = f"{r['time_s']:.2f}" if "time_s" in r else "-"
         lines.append(
             f"| {r['workers']} | {r['kill_count']} | {kill} | {r['killed_at_chunk'] or '-'} "
             f"| {r.get('reclaimed', '-')} "
-            f"| {r['expected']} | {r.get('found', '-')} | {time_s} | {r['ok']} |"
+            f"| {r['ref_count']} | {r.get('count', '-')} | {time_s} | {r['ok']} |"
         )
     return "\n".join(lines)
 
 
 CSV_FIELDS = [
     "timestamp", "commit", "dataset", "files", "size_mb", "workers", "worker_cpus",
-    "worker_threads", "kill_count", "kill_at", "killed_at_chunk",
-    "reclaimed", "expected", "found", "chunks", "time_s", "ok", "error",
+    "worker_threads", "kill_count", "kill_at", "killed_at_chunk", "reclaimed",
+    "ref_count", "count", "errors", "failed_chunks", "chunks", "time_s", "ok", "error",
 ]
 
 
@@ -332,20 +404,20 @@ def environment(context, results):
                if context["worker_threads"] else "liczba wątków automatyczna")
     # Chunk count comes from the master, so the line stays true if CHUNK_SIZE changes
     chunks = next((r["chunks"].split("/")[1] for r in results if "chunks" in r), "?")
-    return (f"Commit `{context['commit']}`, {context['files']} plików, "
+    return (f"Commit `{context['commit']}`, zbiór `{context['dataset']}`: {context['files']} plików, "
             f"{context['size_mb']} MB, {chunks} chunków, docker compose na jednej maszynie, "
-            f"{cpus}, {threads}, wzorzec `{KEYWORD}`, referencja `grep -r -c`.")
+            f"{cpus}, {threads}, referencja `tools/reference/ref.py`.")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="LogGrid kill -9 recovery check")
-    parser.add_argument("--dataset", default="killtest",
-                        help="directory under /data/logs (default: killtest)")
-    parser.add_argument("--files", type=int, default=40)
-    parser.add_argument("--lines", type=int, default=400_000,
-                        help="lines per generated file (~95 B per line)")
+    parser = argparse.ArgumentParser(description="LogGrid telemetry benchmark and kill -9 check")
+    parser.add_argument("--dataset", default="ch60.csv",
+                        help="file or directory under /data/logs (default: ch60.csv)")
+    parser.add_argument("--reference",
+                        help="precomputed ref.py JSON; default: <dataset>.ref.json, computed if missing")
     parser.add_argument("--kill-at", type=float, nargs="*", default=[0.25, 0.5, 0.75],
-                        help="fractions of chunks done at which --kill-count workers are killed")
+                        help="fractions of chunks done at which --kill-count workers are killed; "
+                             "empty for timing runs without a kill")
     parser.add_argument("--no-baseline", action="store_true",
                         help="skip the run without a failure")
     parser.add_argument("--workers", type=int, nargs="+", default=[2],
@@ -379,9 +451,10 @@ def main():
     os.environ["LOGGRID_WORKER_CPUS"] = f"{args.worker_cpus:g}"
     os.environ["LOGGRID_WORKER_THREADS"] = str(args.worker_threads)
 
-    ensure_dataset(args.dataset, args.files, args.lines, timeout_s=600)
-    expected = reference_count(args.dataset)
-    print(f"Reference: {expected} lines with {KEYWORD}")
+    check_dataset(args.dataset)
+    reference = load_reference(args.dataset, args.reference)
+    print(f"Reference: count {reference['count']}, errors {reference['errors']}, "
+          f"sum_scaled {reference['sum_scaled']}")
 
     # Same for every run in the series; stored in each CSV row so the file describes itself
     context = {
@@ -398,11 +471,13 @@ def main():
     print(f"Results: {csv_path}")
 
     scenarios = ([] if args.no_baseline else [None]) + args.kill_at
+    if not scenarios:
+        parser.error("--no-baseline with an empty --kill-at leaves nothing to run")
     results = []
     build = True
     for _ in range(args.repeat):
         for workers, kill_at in [(w, k) for w in args.workers for k in scenarios]:
-            r = run_scenario(args.dataset, kill_at, expected, args.timeout, build,
+            r = run_scenario(args.dataset, kill_at, reference, args.timeout, build,
                              workers, args.kill_count)
             build = False  # images do not change between runs
             print(r)
@@ -411,7 +486,7 @@ def main():
                 **context,
                 **r,
                 "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
-                "time_s": round(r["time_s"], 2) if "time_s" in r else None,
+                "time_s": round(r["time_s"], 3) if "time_s" in r else None,
             })
 
     print()
