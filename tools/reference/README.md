@@ -23,7 +23,7 @@ One JSON line:
 
 - `count`: lines with a valid value.
 - `errors`: every other line, blank lines included. Same as `errors` in LogGrid.
-- `sum_scaled`, `min_scaled`, `max_scaled`: exact sum, minimum and maximum of the valid values, multiplied by `scale` (10^10) and written as integers. They correspond to `sum`, `min` and `max` in LogGrid's `stats`. `min_scaled` and `max_scaled` are `null` when `count` is 0.
+- `sum_scaled`, `min_scaled`, `max_scaled`: exact sum, minimum and maximum of the valid values, multiplied by `scale` (10^10) and written as integers. They correspond to `sumScaled`, `minScaled` and `maxScale` in LogGrid's `stats`. `min_scaled` and `max_scaled` are `null` when `count` is 0.
 - `scale`: 10^10, the same as `LogSystem::kValueScale`.
 - `sum`: `sum_scaled / scale` as a float, for reading by eye only.
 
