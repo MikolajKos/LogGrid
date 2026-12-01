@@ -11,24 +11,25 @@ Usage (from the repository root):
     python3 bench/plot_profile.py <perf.data> <out.svg> "<title>"
 """
 
+import argparse
 import glob
 import re
 import subprocess
 import sys
 from html import escape
 
-TELLG = "tellg() z wywołaniem systemowym lseek"
-GETLINE = "std::getline i kopiowanie do std::string"
-KERNEL_READ = "Jądro: odczyt pliku (read)"
-OTHER = "pozostałe"
+TELLG = "tellg() with the lseek system call"
+GETLINE = "std::getline and copying into std::string"
+KERNEL_READ = "Kernel: reading the file (read)"
+OTHER = "other"
 
 # (label, pattern on "dso symbol") for user-space samples, checked in order; first match wins
 GROUPS = [
     (TELLG, r"istream::tellg|filebuf.*seekoff|lseek"),
-    ("Parser wartości (ParseScaledValue, ParseDigits)", r"TelemetryParser::"),
-    ("FileProcessor::ProcessChunk (z wklejonymi ParseLine i GetField)", r"FileProcessor::ProcessChunk"),
+    ("Value parser (ParseScaledValue, ParseDigits)", r"TelemetryParser::"),
+    ("ProcessChunk (inlined ParseLine, GetField)", r"FileProcessor::ProcessChunk"),
     (GETLINE, r"std::getline|basic_string.*_M_append|istream::sentry"),
-    ("libc (memchr, kopiowanie pamięci)", r"libc\.so|memchr"),
+    ("libc (memchr, memory copies)", r"libc\.so|memchr"),
 ]
 
 
@@ -119,8 +120,8 @@ def render(totals, title, input_name):
     </style>""",
            f'<rect width="{width}" height="{height}" fill="var(--surface)"/>',
            f'<text x="24" y="34" font-size="18" font-weight="600">{escape(title)}</text>',
-           '<text x="24" y="58" font-size="13" class="muted">Udział próbek perf (czas własny funkcji), '
-           f'build RelWithDebInfo, {escape(input_name)} w jednym wątku</text>']
+           '<text x="24" y="58" font-size="13" class="muted">Share of perf samples (self time), '
+           f'RelWithDebInfo build, {escape(input_name)} in one thread</text>']
     for i, (label, value) in enumerate(rows):
         y = top + i * row_h
         cls = "--hi" if label.startswith("tellg") else "--lo"
@@ -134,11 +135,15 @@ def render(totals, title, input_name):
 
 
 def main():
-    if len(sys.argv) != 4:
-        sys.exit('usage: python3 bench/plot_profile.py <perf.data> <out.svg> "<title>"')
-    totals = load_groups(sys.argv[1])
-    with open(sys.argv[2], "w") as f:
-        f.write(render(totals, sys.argv[3], recorded_input(sys.argv[1])))
+    parser = argparse.ArgumentParser(description="Bar chart of a profile_chunk perf profile")
+    parser.add_argument("data", help="perf.data file recorded with perf record -g")
+    parser.add_argument("out", help="output SVG file")
+    parser.add_argument("title")
+    args = parser.parse_args()
+    input_name = recorded_input(args.data)
+    totals = load_groups(args.data)
+    with open(args.out, "w") as f:
+        f.write(render(totals, args.title, input_name))
     for label, value in sorted(totals.items(), key=lambda r: -r[1]):
         print(f"{value:5.1f}%  {label}")
 
