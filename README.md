@@ -153,7 +153,19 @@ With `--worker-cpus`, the script sets the Worker thread count to the CPU limit r
 
 Run it from the repository root. `--dataset` is a file, or a directory of `*.csv` files without subdirectories, under `/data/logs`. The reference is read from `--reference`, or from `<dataset>.ref.json` next to the data; if that file is missing, older than the data or in an old format, `ref.py` is run and its output saved there. On a fast machine without a CPU limit, a 600 MB dataset is analyzed in under a second, so a Worker often finishes its tasks before `docker kill` takes effect and the run is INVALID; use `--worker-cpus` or a larger dataset for kill runs. These runs measure one local machine; timings are for relative comparisons.
 
-`bench/plot_kill_worker.py` draws the mean session time ± standard deviation per scenario from one or more result CSV files (`python3 bench/plot_kill_worker.py out.svg results.csv ...`).
+`bench/plot_kill_worker.py` draws the mean session time ± standard deviation per scenario from one or more result CSV files (`python3 bench/plot_kill_worker.py out.svg results.csv ...`), leaving out the first run of each series. With `--compare "label=file.csv" ...` it draws one bar per file instead, from runs without a failure.
+
+### Results
+
+Linux desktop (Intel Core i5, 10th gen, 16 GB RAM, data on a SATA SSD), `ch60x8.csv` (4965 MB, 117,115,280 records), 2 Workers × 2 CPUs × 2 threads, all runs matching the reference. The numbers hold for this machine only; all files and the other experiments are listed in [`bench/results/README.md`](bench/results/README.md).
+
+Reading the chunk without a `tellg()` call per line made the whole session 3.4× faster. Before the change, `tellg()` and its `lseek` system call took 56% of the single-thread profile.
+
+![Session time before and after the tellg() change](bench/results/2026-12-01_nodelay/tellg_before_after.svg)
+
+With `TCP_NODELAY`, killing a Worker lengthens the session by the work the remaining Worker takes over; detecting the failure and reassigning its tasks adds little on this setup. Without `TCP_NODELAY`, session times were bimodal (4.1–4.3 s or 25.6–26.8 s without a failure), because Nagle's algorithm held back messages that `olc::net` sends as a separate header and body.
+
+![Session time when a Worker is killed](bench/results/2026-12-01_nodelay/kill_worker_nodelay.svg)
 
 ### Profiling the read and parse loop
 
@@ -168,6 +180,8 @@ cmake -B build-prof -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build 
 perf record -g ./build-prof/bench/profile_chunk /data/logs/ch60.csv
 perf report
 ```
+
+On Ubuntu, `perf` needs `sudo sysctl kernel.perf_event_paranoid=1` to record as a normal user, and `sudo sysctl kernel.kptr_restrict=0` to name kernel functions; both reset on reboot. `python3 bench/plot_profile.py perf.data out.svg "title"` groups the profile into components and draws a bar chart. Call graphs from `-g` are cut short in an optimized build, so use the self-time column, or record with `--call-graph dwarf`.
 
 ---
 
