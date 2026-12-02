@@ -7,6 +7,7 @@ Each experiment has its own directory. A row in a CSV file is one run of `bench/
 | [`2026-11-10_kill-regex`](2026-11-10_kill-regex/) | Task recovery after `kill -9` of a Worker | regex search, 1.5–1.9 GB of logs, result compared with `grep -c` | 73 valid runs with a failure; in all of them every chunk was done and the match count equalled `grep -c`. Details in `raport_2026-11-10.md` (in Polish) |
 | [`2026-11-17_worker-threads`](2026-11-17_worker-threads/) | Effect of the CPU limit and the Worker thread count (`LOGGRID_WORKER_THREADS`) | regex search, 1.5 GB of logs | with a 2-CPU limit the failure shows in the time (about 12.4 s → 17.7 s); 1 thread on 2 CPUs about 1.8× slower than 2 threads |
 | [`2026-12-01_nodelay`](2026-12-01_nodelay/) | Effect of `TCP_NODELAY` and of the `tellg()` change on Linux | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | with `TCP_NODELAY` and without `tellg()`: 2.35 s; without `TCP_NODELAY` the time is bimodal (4.1–4.3 s or 25.6–26.8 s); old `tellg()` read with `TCP_NODELAY`: 7.99 s |
+| [`2026-12-02_block-reader`](2026-12-02_block-reader/) | Reading a chunk in 64 KiB blocks instead of `std::getline` per line | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | session without a failure 2.37 s → 1.46 s (about 1.6×); single thread 9.01 s → 7.32 s per pass (about 1.23×) |
 
 ## 2026-11-10_kill-regex
 
@@ -51,3 +52,23 @@ Without `TCP_NODELAY` the session time is bimodal, so a mean is meaningless; bot
 | `tellg_before_after.svg` | bars from `before_tellg_no_kill_x8_linux.csv` and `after_tellg_no_kill_x8_linux.csv`: 7.99 s → 2.35 s, about 3.4× (`bench/plot_kill_worker.py --compare`) |
 | `profile_chunk_before.txt`, `profile_chunk_after.txt` | single-thread time (`profile_chunk`, RelWithDebInfo build) before and after the `tellg()` change: 24.59 s → 9.16 s (about 2.7×) |
 | `perf_before_linux.svg`, `perf_after_linux.svg` | single-thread `perf` profile: `tellg()` with `lseek` 56% of samples before the change, 0% after (`bench/plot_profile.py`); the `perf.data` files are not in the repository |
+
+## 2026-12-02_block-reader
+
+Linux desktop, `ch60x8.csv` (4965 MB, 117,115,280 records), 2 Workers × 2 CPUs × 2 threads, 11 runs per series with the first one left out. Both versions use `TCP_NODELAY` and the tracked read position.
+
+| File | Reading | Commit | Time without a failure |
+|---|---|---|---|
+| `before_no_kill_x8_linux.csv` | `std::getline` per line (`FileProcessor`) | `2c4b63e` | 2.37 s ± 0.08 s (9 runs at 2.33–2.38 s, one at 2.59 s) |
+| `after_no_kill_x8_linux.csv` | 64 KiB blocks (`BufferedChunkProcessor`) | `cbc2086`* | 1.46 s ± 0.02 s |
+
+\* The commit was later amended to `9d448a2` with only its message changed; both have the same file tree (`d469461`).
+
+The two series were measured on the same day about six hours apart (after: 16:30, before: 22:24). `kill_worker.py` checks the session state every 50 ms, so the times fall on steps about 0.05 s apart.
+
+| File | Contents |
+|---|---|
+| `block_reader_before_after.svg` | bars from both CSV files: 2.37 s → 1.46 s (`bench/plot_kill_worker.py --compare`) |
+| `profile_chunk_before.txt`, `profile_chunk_after.txt` | single-thread time (`profile_chunk`, RelWithDebInfo build, 5 MiB chunks, 3 passes): 27.04 s → 21.95 s, about 1.23× |
+
+The cluster gains more (about 1.6×) than one thread (about 1.23×). Why is not measured yet. One possible cause is the number of `read` system calls, which the block reader cuts by about eight times (64 KiB per call instead of the `std::ifstream` buffer), if a system call costs more inside a container; this can be checked with `strace -c`.
