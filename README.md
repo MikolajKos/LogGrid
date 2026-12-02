@@ -163,7 +163,7 @@ Reading the chunk without a `tellg()` call per line made the whole session 3.4×
 
 ![Session time before and after the tellg() change](bench/results/2026-12-01_nodelay/tellg_before_after.svg)
 
-Reading each chunk in 64 KiB blocks and passing lines to the parser as views into the buffer, instead of copying every line with `std::getline`, shortened the session from 2.37 s to 1.46 s (about 1.6×). In one thread the gain is smaller, about 1.23× (`profile_chunk`: 9.01 s → 7.32 s per pass over `ch60x8.csv`); the block reader also makes about 7.8× fewer `read` system calls (`strace -c`), but whether that is why the cluster gains more is not measured. The chart is [`block_reader_before_after.svg`](bench/results/2026-12-02_block-reader/block_reader_before_after.svg).
+Reading each chunk in 64 KiB blocks and passing lines to the parser as views into the buffer, instead of copying every line with `std::getline`, shortened the session from 2.37 s to 1.46 s (about 1.6×). In one thread of a Release build, as in the Docker images, the gain is about 1.45× (`profile_chunk`: 6.68 s → about 4.6 s per pass over `ch60x8.csv`); in the RelWithDebInfo build used for profiling it is about 1.23×. The buffer size (16 KiB–1 MiB) makes no measurable difference. The chart is [`block_reader_before_after.svg`](bench/results/2026-12-02_block-reader/block_reader_before_after.svg).
 
 With `TCP_NODELAY`, killing a Worker lengthens the session by the work the remaining Worker takes over; detecting the failure and reassigning its tasks adds little on this setup. Without `TCP_NODELAY`, session times were bimodal (4.1–4.3 s or 25.6–26.8 s without a failure), because Nagle's algorithm held back messages that `olc::net` sends as a separate header and body.
 
