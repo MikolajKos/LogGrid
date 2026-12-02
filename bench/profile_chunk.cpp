@@ -1,6 +1,6 @@
 /**
  * @file profile_chunk.cpp
- * @brief Runs FileProcessor::ProcessChunk over a whole file in one thread, for profiling.
+ * @brief Runs IChunkProcessor::ProcessChunk over a whole file in one thread, for profiling.
  *
  * Splits the file into chunks the way the Master does and processes them one after
  * another, without the cluster, Docker or the network, so a profiler sees only the
@@ -18,20 +18,23 @@
  */
 
 #include "FileProcessor.hpp"
+#include "IChunkProcessor.hpp"
 
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string>
+
 
 int main(int argc, char* argv[]) {
     if (argc < 2 || argc > 4) {
         std::cerr << "usage: " << argv[0] << " <file> [chunk_mb] [repeat]\n";
         return 2;
     }
-
+    
     const std::string path = argv[1];
     const uint64_t chunkSize = (argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 5) * 1024 * 1024;
     const int repeat = argc > 3 ? std::atoi(argv[3]) : 1;
@@ -42,20 +45,21 @@ int main(int argc, char* argv[]) {
         std::cerr << "cannot read " << path << " or invalid arguments\n";
         return 2;
     }
-
+    
     LogSystem::TaskPayload task{};
     std::strncpy(task.filename, path.c_str(), sizeof(task.filename) - 1);
 
     LogSystem::TelemetryStats total;
     uint64_t chunks = 0;
-
+    
+    const std::unique_ptr<IChunkProcessor> chunkProcessor = std::make_unique<FileProcessor>();
     const auto start = std::chrono::steady_clock::now();
     for (int r = 0; r < repeat; ++r) {
         LogSystem::TelemetryStats pass;
         for (uint64_t offset = 0; offset < fileSize; offset += chunkSize) {
             task.start_offset = offset;
             task.end_offset = std::min(offset + chunkSize, fileSize);
-            pass.Merge(FileProcessor::ProcessChunk(task).stats);
+            pass.Merge(chunkProcessor->ProcessChunk(task).stats);
             ++chunks;
         }
         total = pass;  // every pass reads the same file, keep the stats of one pass. Save only last one because it reads the same file

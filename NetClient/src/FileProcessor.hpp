@@ -1,6 +1,7 @@
 #ifndef FILE_PROCESSOR_HPP
 #define FILE_PROCESSOR_HPP
 
+#include "IChunkProcessor.hpp"
 #include "LogSearchCommon.hpp"
 #include "TelemetryParser.hpp"
 #include "TelemetryStats.hpp"
@@ -13,9 +14,9 @@
 static_assert(TelemetryParser::kPow10[LogSystem::kValueScaleDigits] == LogSystem::kValueScale,
               "TelemetryParser::kPow10 does not match LogSystem::kValueScale");
 
-class FileProcessor {
+class FileProcessor : public IChunkProcessor {
 public:
-    static LogSystem::ChunkResult ProcessChunk(const LogSystem::TaskPayload& task) {
+    LogSystem::ChunkResult ProcessChunk(const LogSystem::TaskPayload& task) const override {
         std::ifstream file(task.filename, std::ios::binary);
 
         if (!file.is_open()) {

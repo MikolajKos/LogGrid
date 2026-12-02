@@ -13,6 +13,7 @@
 WorkerClient::WorkerClient()
     : m_threadPool(CalculateThreadCount(GetThreadsEnv(), std::thread::hardware_concurrency())) {
     std::cout << "[WORKER] Using " << m_threadPool.Size() << " threads\n";
+    m_chunkProcessor = std::make_unique<FileProcessor>();
 }
 
 const char* WorkerClient::GetThreadsEnv() {
@@ -59,7 +60,7 @@ void WorkerClient::OnMessage(olc::net::message<LogSystem::LogSearchMsg>& msg) {
                 // Task id for TaskDone message
                 uint64_t taskId = task.task_id;
                 
-                auto batch = FileProcessor::ProcessChunk(task);
+                auto batch = m_chunkProcessor->ProcessChunk(task);
 
                 batch.search_id = searchId;
                 batch.task_id = taskId;
