@@ -3,7 +3,7 @@
 Reads every sample of a perf.data file with `perf script` and adds its period
 (self time) to one of the groups below, matched by the sampled symbol. Kernel
 samples are split by the system call they belong to, named by the libc wrapper
-in the stack: lseek belongs to tellg(), read to reading the file. User-space stacks
+in the stack: lseek belongs to seeking (tellg() or seekg()), read to reading the file. User-space stacks
 may be cut short without frame pointers, so they are used only to tell whether
 istream::sentry was called from tellg() or from getline().
 
@@ -20,7 +20,9 @@ import subprocess
 import sys
 from html import escape
 
-TELLG = "tellg() with the lseek system call"
+# lseek comes from tellg() per line in the old FileProcessor and from seekg() per block
+# in BufferedChunkProcessor, so the label names both
+TELLG = "Seeking (tellg, seekg) with lseek"
 GETLINE = "std::getline and copying into std::string"
 KERNEL_READ = "Kernel: reading the file (read)"
 OTHER = "other"
@@ -141,7 +143,7 @@ def render(totals, title, input_name):
            f'RelWithDebInfo build, {escape(input_name)} in one thread</text>']
     for i, (label, value) in enumerate(rows):
         y = top + i * row_h
-        cls = "--hi" if label.startswith("tellg") else "--lo"
+        cls = "--hi" if label == TELLG else "--lo"
         w = max(value * scale, 1)
         out.append(f'<text x="{left - 12}" y="{y + 21}" font-size="13" text-anchor="end">{escape(label)}</text>')
         out.append(f'<rect x="{left}" y="{y + 6}" width="{w:.1f}" height="22" rx="4" fill="var({cls})">'

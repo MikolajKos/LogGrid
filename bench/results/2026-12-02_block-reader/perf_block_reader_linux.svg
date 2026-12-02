@@ -21,8 +21,8 @@
 <text x="368" y="251" font-size="13" text-anchor="end">Kernel: reading the file (read)</text>
 <rect x="380" y="236" width="41.7" height="22" rx="4" fill="var(--lo)"><title>Kernel: reading the file (read): 5.3%</title></rect>
 <text x="429.7" y="252" font-size="13" font-weight="600">5.3%</text>
-<text x="368" y="297" font-size="13" text-anchor="end">tellg() with the lseek system call</text>
-<rect x="380" y="282" width="1.8" height="22" rx="4" fill="var(--hi)"><title>tellg() with the lseek system call: 0.2%</title></rect>
+<text x="368" y="297" font-size="13" text-anchor="end">Seeking (tellg, seekg) with lseek</text>
+<rect x="380" y="282" width="1.8" height="22" rx="4" fill="var(--hi)"><title>Seeking (tellg, seekg) with lseek: 0.2%</title></rect>
 <text x="389.8" y="298" font-size="13" font-weight="600">0.2%</text>
 <text x="368" y="343" font-size="13" text-anchor="end">std::getline and copying into std::string</text>
 <rect x="380" y="328" width="1.0" height="22" rx="4" fill="var(--lo)"><title>std::getline and copying into std::string: 0.0%</title></rect>
