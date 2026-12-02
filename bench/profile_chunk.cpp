@@ -17,6 +17,7 @@
  *   perf report
  */
 
+#include "BufferedChunkProcessor.hpp"
 #include "FileProcessor.hpp"
 #include "IChunkProcessor.hpp"
 
@@ -52,7 +53,7 @@ int main(int argc, char* argv[]) {
     LogSystem::TelemetryStats total;
     uint64_t chunks = 0;
     
-    const std::unique_ptr<IChunkProcessor> chunkProcessor = std::make_unique<FileProcessor>();
+    const std::unique_ptr<IChunkProcessor> chunkProcessor = std::make_unique<BufferedChunkProcessor>();
     const auto start = std::chrono::steady_clock::now();
     for (int r = 0; r < repeat; ++r) {
         LogSystem::TelemetryStats pass;

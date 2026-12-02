@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "BufferedChunkProcessor.hpp"
 #include "FileProcessor.hpp"
 
 namespace {
@@ -93,7 +94,18 @@ protected:
     T processor;
 };
 
-using ChunkProcessors = ::testing::Types<FileProcessor>;
+/**
+ * @brief BufferedChunkProcessor with a 4-byte buffer.
+ *
+ * Every 10-byte test line is longer than the buffer, so the tests also go through
+ * the buffer growth, and after it the block boundaries fall inside lines.
+ */
+class TinyBufferProcessor : public BufferedChunkProcessor {
+public:
+    TinyBufferProcessor() : BufferedChunkProcessor(4) {}
+};
+
+using ChunkProcessors = ::testing::Types<FileProcessor, BufferedChunkProcessor, TinyBufferProcessor>;
 TYPED_TEST_SUITE(ChunkProcessorTest, ChunkProcessors);
 
 TYPED_TEST(ChunkProcessorTest, StandardFileStats) {
