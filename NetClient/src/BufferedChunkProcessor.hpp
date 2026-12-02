@@ -107,6 +107,7 @@ public:
             // Without growing, the next read would start at the same offset forever.
             if (i == 0 && n == capacity) {
                 capacity *= 2;
+                buffer.clear();   // the block is read again, so the old bytes need not be copied
                 buffer.resize(capacity);
                 continue;   // read the same line again into the larger buffer
             }

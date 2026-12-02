@@ -26,8 +26,11 @@ private:
     void SendHello();
     void SendTaskDone(const LogSystem::ChunkResult& batch);
     static const char* GetThreadsEnv();
-    private:
-    std::unique_ptr<IChunkProcessor> m_chunkProcessor;
+
+    // Declared before m_threadPool on purpose: members are destroyed in reverse order,
+    // so the pool joins its threads, which may still be in ProcessChunk, before the
+    // processor is destroyed
+    const std::unique_ptr<IChunkProcessor> m_chunkProcessor;
     ThreadPool m_threadPool;
     std::atomic<bool> m_shouldDisconnect = false;
 };

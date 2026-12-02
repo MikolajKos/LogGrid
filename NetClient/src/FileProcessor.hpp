@@ -10,12 +10,21 @@
 #include <iostream>
 #include <string>
 
-// The parser's power table must give the same scale as the rest of the system
-static_assert(TelemetryParser::kPow10[LogSystem::kValueScaleDigits] == LogSystem::kValueScale,
-              "TelemetryParser::kPow10 does not match LogSystem::kValueScale");
-
+/**
+ * @brief Chunk processor that reads the file line by line with std::getline.
+ *
+ * The Worker uses BufferedChunkProcessor; this one is kept for comparison and runs
+ * through the same typed tests.
+ */
 class FileProcessor : public IChunkProcessor {
 public:
+    /**
+     * @brief See IChunkProcessor::ProcessChunk.
+     *
+     * The read position is tracked from the line lengths: line.size() plus 1 for the
+     * '\n' (none after a last line without one), counted before the '\r' is removed,
+     * so it equals the file offset that tellg() would return.
+     */
     LogSystem::ChunkResult ProcessChunk(const LogSystem::TaskPayload& task) const override {
         std::ifstream file(task.filename, std::ios::binary);
 

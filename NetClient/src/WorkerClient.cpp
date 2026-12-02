@@ -8,13 +8,12 @@
 
 #include "WorkerClient.hpp"
 #include "BufferedChunkProcessor.hpp"
-#include "FileProcessor.hpp"
 
 // Constructor with ThreadPool initialization
 WorkerClient::WorkerClient()
-    : m_threadPool(CalculateThreadCount(GetThreadsEnv(), std::thread::hardware_concurrency())) {
+    : m_chunkProcessor(std::make_unique<BufferedChunkProcessor>()),
+      m_threadPool(CalculateThreadCount(GetThreadsEnv(), std::thread::hardware_concurrency())) {
     std::cout << "[WORKER] Using " << m_threadPool.Size() << " threads\n";
-    m_chunkProcessor = std::make_unique<BufferedChunkProcessor>();
 }
 
 const char* WorkerClient::GetThreadsEnv() {
