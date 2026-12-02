@@ -1,11 +1,13 @@
 #ifndef WORKER_CLIENT_HPP
 #define WORKER_CLIENT_HPP
 
-#include <atomic>
-
+#include "IChunkProcessor.hpp"
 #include "LogSearchCommon.hpp"
 #include "olc_net.hpp"
 #include "ThreadPool.hpp"
+
+#include <atomic>
+#include <memory>
 
 class WorkerClient : public olc::net::client_interface<LogSystem::LogSearchMsg> {
 public:
@@ -24,7 +26,11 @@ private:
     void SendHello();
     void SendTaskDone(const LogSystem::ChunkResult& batch);
     static const char* GetThreadsEnv();
-private:
+
+    // Declared before m_threadPool on purpose: members are destroyed in reverse order,
+    // so the pool joins its threads, which may still be in ProcessChunk, before the
+    // processor is destroyed
+    const std::unique_ptr<IChunkProcessor> m_chunkProcessor;
     ThreadPool m_threadPool;
     std::atomic<bool> m_shouldDisconnect = false;
 };

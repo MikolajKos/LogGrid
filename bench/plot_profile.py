@@ -3,7 +3,7 @@
 Reads every sample of a perf.data file with `perf script` and adds its period
 (self time) to one of the groups below, matched by the sampled symbol. Kernel
 samples are split by the system call they belong to, named by the libc wrapper
-in the stack: lseek belongs to tellg(), read to reading the file. User-space stacks
+in the stack: lseek belongs to seeking (tellg() or seekg()), read to reading the file. User-space stacks
 may be cut short without frame pointers, so they are used only to tell whether
 istream::sentry was called from tellg() or from getline().
 
@@ -20,7 +20,9 @@ import subprocess
 import sys
 from html import escape
 
-TELLG = "tellg() with the lseek system call"
+# lseek comes from tellg() per line in the old FileProcessor and from seekg() per block
+# in BufferedChunkProcessor, so the label names both
+TELLG = "Seeking (tellg, seekg) with lseek"
 GETLINE = "std::getline and copying into std::string"
 KERNEL_READ = "Kernel: reading the file (read)"
 OTHER = "other"
@@ -29,7 +31,9 @@ OTHER = "other"
 GROUPS = [
     (TELLG, r"istream::tellg|filebuf.*seekoff|lseek"),
     ("Value parser (ParseScaledValue, ParseDigits)", r"TelemetryParser::"),
-    ("ProcessChunk (inlined ParseLine, GetField)", r"FileProcessor::ProcessChunk"),
+    # FileProcessor or BufferedChunkProcessor, with the helpers the compiler did not inline
+    ("ProcessChunk (inlined ParseLine, GetField)",
+     r"(FileProcessor|BufferedChunkProcessor)::(ProcessChunk|ProcessLine|FindFirstLineStart)"),
     (GETLINE, r"std::getline|basic_string.*_M_append|istream::sentry"),
     ("libc (memchr, memory copies)", r"libc\.so|memchr"),
 ]
@@ -94,9 +98,12 @@ def recorded_input(data_path):
                          capture_output=True, text=True).stdout
     for line in out.splitlines():
         if line.startswith("# cmdline :"):
-            for arg in line.split()[3:]:
-                if arg.startswith("/") and "profile_chunk" not in arg and not arg.endswith("perf"):
-                    return arg.rsplit("/", 1)[1]
+            # The data file is the first argument after profile_chunk; perf's own
+            # arguments before it (such as -o out.data) are not the input
+            args = line.split()[3:]
+            for i, arg in enumerate(args[:-1]):
+                if arg.endswith("profile_chunk"):
+                    return args[i + 1].rsplit("/", 1)[-1]
     return "?"
 
 
@@ -136,7 +143,7 @@ def render(totals, title, input_name):
            f'RelWithDebInfo build, {escape(input_name)} in one thread</text>']
     for i, (label, value) in enumerate(rows):
         y = top + i * row_h
-        cls = "--hi" if label.startswith("tellg") else "--lo"
+        cls = "--hi" if label == TELLG else "--lo"
         w = max(value * scale, 1)
         out.append(f'<text x="{left - 12}" y="{y + 21}" font-size="13" text-anchor="end">{escape(label)}</text>')
         out.append(f'<rect x="{left}" y="{y + 6}" width="{w:.1f}" height="22" rx="4" fill="var({cls})">'

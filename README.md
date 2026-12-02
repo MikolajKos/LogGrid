@@ -163,21 +163,23 @@ Reading the chunk without a `tellg()` call per line made the whole session 3.4×
 
 ![Session time before and after the tellg() change](bench/results/2026-12-01_nodelay/tellg_before_after.svg)
 
+Reading each chunk in 64 KiB blocks and passing lines to the parser as views into the buffer, instead of copying every line with `std::getline`, shortened the session from 2.37 s to 1.46 s (about 1.6×). In one thread of a Release build, as in the Docker images, the gain is about 1.45× (`profile_chunk`: 6.68 s → about 4.6 s per pass over `ch60x8.csv`); in the RelWithDebInfo build used for profiling it is about 1.23×. The buffer size (16 KiB–1 MiB) makes no measurable difference. The chart is [`block_reader_before_after.svg`](bench/results/2026-12-02_block-reader/block_reader_before_after.svg).
+
 With `TCP_NODELAY`, killing a Worker lengthens the session by the work the remaining Worker takes over; detecting the failure and reassigning its tasks adds little on this setup. Without `TCP_NODELAY`, session times were bimodal (4.1–4.3 s or 25.6–26.8 s without a failure), because Nagle's algorithm held back messages that `olc::net` sends as a separate header and body.
 
 ![Session time when a Worker is killed](bench/results/2026-12-01_nodelay/kill_worker_nodelay.svg)
 
 ### Profiling the read and parse loop
 
-`profile_chunk` runs `FileProcessor::ProcessChunk` over a whole file in one thread, split into chunks the way the Master does, without the cluster, Docker or the network. It prints the time, the single-thread throughput and the merged statistics, which can be compared with `tools/reference/ref.py`.
+`profile_chunk` runs `BufferedChunkProcessor::ProcessChunk`, the chunk processor the Worker uses, over a whole file in one thread, split into chunks the way the Master does, without the cluster, Docker or the network. It prints the time, the single-thread throughput and the merged statistics, which can be compared with `tools/reference/ref.py`. To measure another `IChunkProcessor` implementation, change the `std::make_unique` line in `bench/profile_chunk.cpp`.
 
 ```bash
 # Optimized build with debug symbols, so a profiler sees function names
 cmake -B build-prof -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build-prof --target profile_chunk
-./build-prof/bench/profile_chunk /data/logs/ch60.csv            # [chunk_mb] [repeat] are optional
+./build-prof/bench/profile_chunk /data/logs/ch60x8.csv 5 3      # [chunk_mb] [repeat] are optional (default 5 MiB, 1 pass)
 
 # Profile with perf (on WSL2: sudo apt install linux-tools-generic)
-perf record -g ./build-prof/bench/profile_chunk /data/logs/ch60.csv
+perf record -g ./build-prof/bench/profile_chunk /data/logs/ch60x8.csv
 perf report
 ```
 
@@ -295,13 +297,15 @@ On Ubuntu, `perf` needs `sudo sysctl kernel.perf_event_paranoid=1` to record as 
 ├── bench
 │   ├── kill_worker.py               # Benchmark and kill -9 check against the reference program
 │   ├── plot_kill_worker.py          # Chart of session times from result CSV files
-│   ├── profile_chunk.cpp            # Single-threaded FileProcessor run for profiling
+│   ├── profile_chunk.cpp            # Single-threaded chunk processor run for profiling
 │   └── results/                     # CSV results, charts and reports
 ├── docker-compose.yml
 ├── Dockerfile
 ├── NetClient                        # Worker node
 │   └── src
-│       ├── FileProcessor.hpp        # Chunk processing: reads lines, updates chunk stats
+│       ├── BufferedChunkProcessor.hpp # Chunk processing used by the Worker: 64 KiB blocks, lines as views
+│       ├── FileProcessor.hpp        # Earlier chunk processing with std::getline, kept for comparison
+│       ├── IChunkProcessor.hpp      # Interface for chunk processing implementations
 │       ├── TelemetryParser.hpp      # CSV line → fixed-point value (value × 10^10)
 │       ├── ThreadPool.hpp           # Custom fixed-size thread pool
 │       ├── WorkerClient.hpp/cpp     # ASIO client, task dispatch loop

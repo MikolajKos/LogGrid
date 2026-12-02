@@ -7,6 +7,7 @@ Each experiment has its own directory. A row in a CSV file is one run of `bench/
 | [`2026-11-10_kill-regex`](2026-11-10_kill-regex/) | Task recovery after `kill -9` of a Worker | regex search, 1.5–1.9 GB of logs, result compared with `grep -c` | 73 valid runs with a failure; in all of them every chunk was done and the match count equalled `grep -c`. Details in `raport_2026-11-10.md` (in Polish) |
 | [`2026-11-17_worker-threads`](2026-11-17_worker-threads/) | Effect of the CPU limit and the Worker thread count (`LOGGRID_WORKER_THREADS`) | regex search, 1.5 GB of logs | with a 2-CPU limit the failure shows in the time (about 12.4 s → 17.7 s); 1 thread on 2 CPUs about 1.8× slower than 2 threads |
 | [`2026-12-01_nodelay`](2026-12-01_nodelay/) | Effect of `TCP_NODELAY` and of the `tellg()` change on Linux | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | with `TCP_NODELAY` and without `tellg()`: 2.35 s; without `TCP_NODELAY` the time is bimodal (4.1–4.3 s or 25.6–26.8 s); old `tellg()` read with `TCP_NODELAY`: 7.99 s |
+| [`2026-12-02_block-reader`](2026-12-02_block-reader/) | Reading a chunk in 64 KiB blocks instead of `std::getline` per line | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | session without a failure 2.37 s → 1.46 s (about 1.6×); single thread in a Release build 6.68 s → 4.6 s per pass (about 1.45×); buffer size 16 KiB–1 MiB makes no measurable difference |
 
 ## 2026-11-10_kill-regex
 
@@ -51,3 +52,30 @@ Without `TCP_NODELAY` the session time is bimodal, so a mean is meaningless; bot
 | `tellg_before_after.svg` | bars from `before_tellg_no_kill_x8_linux.csv` and `after_tellg_no_kill_x8_linux.csv`: 7.99 s → 2.35 s, about 3.4× (`bench/plot_kill_worker.py --compare`) |
 | `profile_chunk_before.txt`, `profile_chunk_after.txt` | single-thread time (`profile_chunk`, RelWithDebInfo build) before and after the `tellg()` change: 24.59 s → 9.16 s (about 2.7×) |
 | `perf_before_linux.svg`, `perf_after_linux.svg` | single-thread `perf` profile: `tellg()` with `lseek` 56% of samples before the change, 0% after (`bench/plot_profile.py`); the `perf.data` files are not in the repository |
+
+## 2026-12-02_block-reader
+
+Linux desktop, `ch60x8.csv` (4965 MB, 117,115,280 records), 2 Workers × 2 CPUs × 2 threads, 11 runs per series with the first one left out. Both versions use `TCP_NODELAY` and the tracked read position.
+
+| File | Reading | Commit | Time without a failure |
+|---|---|---|---|
+| `before_no_kill_x8_linux.csv` | `std::getline` per line (`FileProcessor`) | `2c4b63e` | 2.37 s ± 0.08 s (9 runs at 2.33–2.38 s, one at 2.59 s) |
+| `after_no_kill_x8_linux.csv` | 64 KiB blocks (`BufferedChunkProcessor`) | `cbc2086`* | 1.46 s ± 0.02 s |
+
+\* The commit was later amended to `9d448a2` with only its message changed; both have the same file tree (`d469461`).
+
+The two series were measured on the same day about six hours apart (after: 16:30, before: 22:24). `kill_worker.py` checks the session state every 50 ms, so the times fall on steps about 0.05 s apart.
+
+| File | Contents |
+|---|---|
+| `block_reader_before_after.svg` | bars from both CSV files: 2.37 s → 1.46 s (`bench/plot_kill_worker.py --compare`) |
+| `profile_chunk_before.txt`, `profile_chunk_after.txt` | single-thread time (`profile_chunk`, RelWithDebInfo build, 5 MiB chunks, 3 passes): 27.04 s → 21.95 s, about 1.23× |
+| `buffer_size_release.txt` | single-thread time in a Release build (`-O3`, as in the Docker images), 3 passes, two rounds: `std::getline` 20.34 / 19.74 s, block reader 13.5–14.2 s for buffers of 16, 64, 128, 256 and 1024 KiB |
+| `perf_block_reader_linux.svg` | single-thread `perf` profile after the change (one pass, 7.06 s of samples): value parser 44.8%, ProcessChunk 25.9%, libc 23.4%, kernel `read` 5.3%, `std::getline` 0%; the profile before it is `2026-12-01_nodelay/perf_after_linux.svg` (`bench/plot_profile.py`) |
+| `strace_getline.txt`, `strace_block.txt` | system calls of one `profile_chunk` pass (`strace -c`, `-O2` build): `read` 636,541 → 81,434 calls, `lseek` 2,981 → 82,401, all four counted calls 641,520 → 165,833 |
+
+The single-thread gain depends on the build. In RelWithDebInfo (`-O2`, used for profiling) it is about 1.23×, in Release (`-O3`, used in the Docker images) about 1.45× (6.68 s → about 4.6 s per pass, `buffer_size_release.txt`). The cluster result (about 1.6×) should be compared with the Release number. With four threads the cluster is about 3.15× faster than one Release thread (4.6 s / 1.46 s); per thread that is about 850 MiB/s against about 1080 MiB/s in `profile_chunk`. The session time also includes task dispatch, messages and the 50 ms polling step, and four active cores may run at a lower clock than one; how much each adds is not measured.
+
+Buffer sizes from 16 KiB to 1 MiB differ by less than the difference between two rounds of the same size, so the 64 KiB default stays. Reading is a small part of the time: on the same machine `cat` of the cached file takes 0.40 s and `wc -l` 0.52 s, against about 4.6 s for a whole pass.
+
+`strace -c` shows that the old version reads through the `std::ifstream` buffer about 8 KiB per `read` call (5,206,372,296 B / 636,541 calls), and the block reader 64 KiB per call: about 7.8× fewer `read` calls. The block reader adds one `lseek` per block, because it calls `seekg` before every read, so the total count of these system calls falls about 3.9× (see `KNOWN_ISSUES.md`).

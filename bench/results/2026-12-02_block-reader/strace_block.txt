@@ -1,0 +1,9 @@
+# strace -c -e trace=read,lseek,openat,close profile_chunk /data/logs/ch60x8.csv 5 1 (BufferedChunkProcessor, commit d6dcd82, g++ -O2 -g); profile_chunk time under strace: 9.44 s
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 76,83    0,063554           0     81434           read
+ 21,97    0,018174           0     82401           lseek
+  0,78    0,000645           0       999           openat
+  0,42    0,000350           0       999           close
+------ ----------- ----------- --------- --------- ----------------
+100,00    0,082723           0    165833           total
