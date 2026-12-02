@@ -29,7 +29,9 @@ OTHER = "other"
 GROUPS = [
     (TELLG, r"istream::tellg|filebuf.*seekoff|lseek"),
     ("Value parser (ParseScaledValue, ParseDigits)", r"TelemetryParser::"),
-    ("ProcessChunk (inlined ParseLine, GetField)", r"FileProcessor::ProcessChunk"),
+    # FileProcessor or BufferedChunkProcessor, with the helpers the compiler did not inline
+    ("ProcessChunk (inlined ParseLine, GetField)",
+     r"(FileProcessor|BufferedChunkProcessor)::(ProcessChunk|ProcessLine|FindFirstLineStart)"),
     (GETLINE, r"std::getline|basic_string.*_M_append|istream::sentry"),
     ("libc (memchr, memory copies)", r"libc\.so|memchr"),
 ]
@@ -94,9 +96,12 @@ def recorded_input(data_path):
                          capture_output=True, text=True).stdout
     for line in out.splitlines():
         if line.startswith("# cmdline :"):
-            for arg in line.split()[3:]:
-                if arg.startswith("/") and "profile_chunk" not in arg and not arg.endswith("perf"):
-                    return arg.rsplit("/", 1)[1]
+            # The data file is the first argument after profile_chunk; perf's own
+            # arguments before it (such as -o out.data) are not the input
+            args = line.split()[3:]
+            for i, arg in enumerate(args[:-1]):
+                if arg.endswith("profile_chunk"):
+                    return args[i + 1].rsplit("/", 1)[-1]
     return "?"
 
 
