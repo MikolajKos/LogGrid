@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -175,4 +176,41 @@ TYPED_TEST(ChunkProcessorTest, ComputesStatsForEdgeCases) {
         EXPECT_EQ(result.stats.errors, c.expectedErrors);
         EXPECT_EQ(result.stats.sum, c.expectedSum);
     }
+}
+
+// A buffer size of 0 would read nothing and silently return empty statistics
+TEST(BufferedChunkProcessorTest, ZeroBufferSizeIsRejected) {
+    EXPECT_THROW(BufferedChunkProcessor(0), std::invalid_argument);
+}
+
+// The last line has no '\n' and fills the buffer exactly, so the first read is full
+// (n == capacity) without a single '\n'. The buffer must grow, and the read after it
+// is short (end of file), which processes the line as the last one.
+TEST(BufferedChunkProcessorTest, LastLineWithoutNewlineFillsTheBuffer) {
+    const std::string lastLine = "2,0,c,0.2";   // 9 bytes
+    WriteTestFile(lastLine);
+    const BufferedChunkProcessor processor(lastLine.size());
+
+    auto result = processor.ProcessChunk(MakeTask(kTestFile, 0, 1000));
+
+    EXPECT_EQ(result.stats.count, 1u);
+    EXPECT_EQ(result.stats.sum, 2 * kTenth);
+    EXPECT_EQ(result.stats.errors, 0u);
+
+    std::filesystem::remove(kTestFile);
+}
+
+// The first block ends exactly on '\n' (i == n == capacity), so the next read starts
+// at the last line, which has no '\n' and is shorter than the buffer
+TEST(BufferedChunkProcessorTest, BlockEndsOnNewlineBeforeLastLine) {
+    WriteTestFile(kLine1 + "2,0,c,0.2");   // 10-byte line, then 9 bytes without '\n'
+    const BufferedChunkProcessor processor(kLine1.size());
+
+    auto result = processor.ProcessChunk(MakeTask(kTestFile, 0, 1000));
+
+    EXPECT_EQ(result.stats.count, 2u);
+    EXPECT_EQ(result.stats.sum, 3 * kTenth);
+    EXPECT_EQ(result.stats.errors, 0u);
+
+    std::filesystem::remove(kTestFile);
 }
