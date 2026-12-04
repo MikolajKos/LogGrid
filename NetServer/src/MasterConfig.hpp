@@ -38,17 +38,17 @@ inline MasterConfig LoadMasterConfigFromEnv() {
 
     // The range check keeps the ports within uint16_t, so the casts are lossless
     config.tcpPort = static_cast<uint16_t>(
-        EnvConfig::ReadEnvNumber("LOGGRID_MASTER_PORT", config.tcpPort, 1, 65535));
+        EnvConfig::ReadEnvNumber(EnvConfig::Names::kMasterPort, config.tcpPort, 1, 65535));
     config.httpPort = static_cast<uint16_t>(
-        EnvConfig::ReadEnvNumber("LOGGRID_HTTP_PORT", config.httpPort, 1, 65535));
+        EnvConfig::ReadEnvNumber(EnvConfig::Names::kHttpPort, config.httpPort, 1, 65535));
 
     // At most 4096 MiB, so the product stays far below the uint64_t limit
-    config.chunkSize = EnvConfig::ReadEnvNumber("LOGGRID_CHUNK_MB", config.chunkSize / MasterConfig::kMiB, 1, 4096)
+    config.chunkSize = EnvConfig::ReadEnvNumber(EnvConfig::Names::kChunkMb, config.chunkSize / MasterConfig::kMiB, 1, 4096)
                        * MasterConfig::kMiB;
 
-    if (const char* input = std::getenv("LOGGRID_INPUT_DIR"); input && *input != '\0')
+    if (const char* input = std::getenv(EnvConfig::Names::kInputDir); input && *input != '\0')
         config.inputDir = input;
-    if (const char* output = std::getenv("LOGGRID_OUTPUT_DIR"); output && *output != '\0')
+    if (const char* output = std::getenv(EnvConfig::Names::kOutputDir); output && *output != '\0')
         config.outputDir = output;
 
     return config;

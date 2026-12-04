@@ -10,6 +10,23 @@
 #include <string>
 
 /**
+ * @brief Names of all environment variables LogGrid reads, in one place.
+ *
+ * The Master and the Worker read some of the same variables (LOGGRID_MASTER_PORT),
+ * so both use these constants: a typo in a name is a compile error instead of a
+ * setting that is silently ignored.
+ */
+namespace EnvConfig::Names {
+    inline constexpr const char* kMasterHost    = "LOGGRID_MASTER_HOST";    /**< Master host for the Worker. */
+    inline constexpr const char* kMasterPort    = "LOGGRID_MASTER_PORT";    /**< Master port for Workers; read by both processes. */
+    inline constexpr const char* kHttpPort      = "LOGGRID_HTTP_PORT";      /**< Port of the Master's HTTP API. */
+    inline constexpr const char* kChunkMb       = "LOGGRID_CHUNK_MB";       /**< Chunk size in MiB. */
+    inline constexpr const char* kInputDir      = "LOGGRID_INPUT_DIR";      /**< Root directory of input files. */
+    inline constexpr const char* kOutputDir     = "LOGGRID_OUTPUT_DIR";     /**< Root directory for session output. */
+    inline constexpr const char* kWorkerThreads = "LOGGRID_WORKER_THREADS"; /**< Worker thread count; 0 means auto. */
+}
+
+/**
  * @brief Reads numeric settings (chunk size, ports) from environment variables.
  *
  * A variable that is not set or is empty gives the default value. A variable that
