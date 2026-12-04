@@ -3,20 +3,33 @@
 #include <thread>
 
 #include "HttpApi.hpp"
+#include "MasterConfig.hpp"
 #include "MasterServer.hpp"
+
+#include <stdexcept>
 
 using namespace std::literals::chrono_literals;
 
 int main() {
-    std::cout << "[MASTER] Starting the server...\n";
+    MasterConfig config;
+    try {
+        config = LoadMasterConfigFromEnv();
+    }
+    catch (const std::invalid_argument& e) {
+        std::cerr << "[MASTER] Invalid configuration: " << e.what() << "\n";
+        return 1;
+    }
 
-    MasterServer server(60000);
+    std::cout << "[MASTER] Starting the server on port " << config.tcpPort
+              << ", chunk size " << config.chunkSize / MasterConfig::kMiB << " MiB...\n";
+
+    MasterServer server(config);
     
     server.Start();
     std::cout << "[MASTER] The server is running and waiting for Workers\n";
     
     HttpApi api(server);
-    api.Start(8080);
+    api.Start(config.httpPort);
 
     while (true) {
         server.Update();

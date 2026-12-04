@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "MasterConfig.hpp"
 #include "olc_net.hpp"
 #include "ISearchService.hpp"
 #include "LogSearchCommon.hpp"
@@ -44,9 +45,12 @@ class MasterServer : public olc::net::server_interface<LogSystem::LogSearchMsg>,
 public:
     /**
      * @brief Constructs the MasterServer and binds the internal ASIO TCP server to a port.
-     * @param port The TCP port to listen on for Worker connections.
+     * @param config TCP port, chunk size and input and output directories; the Master
+     *               reads no environment variables itself (see LoadMasterConfigFromEnv()).
+     * @throws std::invalid_argument if config.chunkSize is 0, which would split a file
+     *         into chunks forever.
      */
-    explicit MasterServer(uint16_t port);
+    explicit MasterServer(const MasterConfig& config);
     
     /**
      * @brief Virtual destructor to ensure polymorphic cleanup via ISearchService pointers.
@@ -202,7 +206,7 @@ private:
     /**
      * @brief Slices a single file into byte-aligned chunks and appends them to a local task list.
      *
-     * Computes start_offset and end_offset in increments of CHUNK_SIZE using std::min to
+     * Computes start_offset and end_offset in increments of m_chunkSize using std::min to
      * naturally handle the final incomplete chunk. Touches no shared state and takes no lock;
      * tasks are published later in a single step by AddPendingTasks().
      *
@@ -299,8 +303,10 @@ private:
     
     std::unordered_map<uint32_t, uint64_t> m_workersFreeSlots; /**< Number of available processing thread slots per Worker ID. */
     
-    uint64_t m_nextSearchId = 0; /**< Monotonically increasing counter for assigning unique search IDs. */
-    uint64_t m_nextTaskId = 0; /**< Monotonically increasing counter for assigning unique task IDs. */
+    uint64_t m_nextSearchId{0}; /**< Monotonically increasing counter for assigning unique search IDs. */
+    uint64_t m_nextTaskId{0}; /**< Monotonically increasing counter for assigning unique task IDs. */
+
+    const uint64_t m_chunkSize; /**< Chunk size in bytes from MasterConfig, greater than 0. */
 
     std::string m_base_dir; /**< Root output storage sandbox directory for LogGrid session files (e.g. /data/loggrid). */
     std::string m_input_dir; /**< Root input directory where logs are stored */

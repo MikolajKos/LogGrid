@@ -1,28 +1,18 @@
 #include <iostream>
+#include <stdexcept>
 #include <filesystem>
 #include <fstream>
 #include <vector>
 
 #include "MasterServer.hpp"
 
-#define DOCKER_DEBUG
-
-#ifdef DOCKER_DEBUG
-    // 5 MB chunk size
-    constexpr uint64_t CHUNK_SIZE = 5 * 1024 * 1024;
-#else
-    // 128 MB chunk size
-    constexpr uint64_t CHUNK_SIZE = 128 * 1024 * 1024;
-#endif
-
-
-MasterServer::MasterServer(uint16_t port)
-    : olc::net::server_interface<LogSystem::LogSearchMsg>(port) {
-    const char* envInput = std::getenv("LOGGRID_INPUT_DIR");
-    m_input_dir = envInput ? envInput : "/app/data";
-
-    const char* envOutput = std::getenv("LOGGRID_OUTPUT_DIR");
-    m_base_dir = envOutput ? envOutput : "/data/loggrid";
+MasterServer::MasterServer(const MasterConfig& config)
+    : olc::net::server_interface<LogSystem::LogSearchMsg>(config.tcpPort),
+      m_chunkSize(config.chunkSize),
+      m_base_dir(config.outputDir),
+      m_input_dir(config.inputDir) {
+    if (m_chunkSize == 0)
+        throw std::invalid_argument("MasterServer: chunk size must be greater than 0");
 }
 
 uint64_t MasterServer::StartSearch(const std::string& filepath, const SearchConfig& config) {
@@ -186,9 +176,9 @@ void MasterServer::EnqueueFileChunks(const std::filesystem::path& filepath, cons
 
     while (currentByte < fileSize) {
         baseTask.start_offset = currentByte;
-        baseTask.end_offset = std::min(currentByte + CHUNK_SIZE, fileSize);
+        baseTask.end_offset = std::min(currentByte + m_chunkSize, fileSize);
         outTasks.push_back(baseTask);
-        currentByte += CHUNK_SIZE;
+        currentByte += m_chunkSize;
     }
 }
 
