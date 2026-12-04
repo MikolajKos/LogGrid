@@ -5,10 +5,17 @@ services:
       dockerfile: Dockerfile
       target: master_image
     ports:
-      - "60000:60000"
-      - "8080:8080"
+      # Port mappings need a number, so the defaults are repeated here;
+      # they must match MasterConfig (NetServer/src/MasterConfig.hpp)
+      - "${LOGGRID_MASTER_PORT:-60000}:${LOGGRID_MASTER_PORT:-60000}"
+      - "${LOGGRID_HTTP_PORT:-8080}:${LOGGRID_HTTP_PORT:-8080}"
     tty: true
     environment:
+      # Passed only when set on the host; otherwise the Master uses its own defaults
+      - LOGGRID_MASTER_PORT
+      - LOGGRID_HTTP_PORT
+      - LOGGRID_CHUNK_MB
+      # Paths inside the container, tied to the volumes below
       - LOGGRID_INPUT_DIR=/app/data
       - LOGGRID_OUTPUT_DIR=/data/loggrid
     volumes:
@@ -28,8 +35,11 @@ services:
     # CPU limit per worker, e.g. LOGGRID_WORKER_CPUS=2; 0 means no limit
     cpus: ${LOGGRID_WORKER_CPUS:-0}
     environment:
-      # Worker thread count; 0 = auto (hardware threads - 1). Auto does not see
-      # the cpus limit above, so with LOGGRID_WORKER_CPUS set this too, e.g. both to 2
-      - LOGGRID_WORKER_THREADS=${LOGGRID_WORKER_THREADS:-0}
+      # Passed only when set on the host; otherwise the Worker uses its own defaults
+      - LOGGRID_MASTER_HOST
+      - LOGGRID_MASTER_PORT
+      # Worker thread count; not set or 0 = auto (hardware threads - 1). Auto does not
+      # see the cpus limit above, so with LOGGRID_WORKER_CPUS set this too, e.g. both to 2
+      - LOGGRID_WORKER_THREADS
     volumes:
       - /data/logs:/app/data:ro # read only
