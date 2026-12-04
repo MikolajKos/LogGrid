@@ -97,6 +97,9 @@ docker compose up -d --build --scale worker=2
 # uses its machine's logical CPUs - 1 and does not see the CPU limit
 # LOGGRID_WORKER_CPUS=2 LOGGRID_WORKER_THREADS=2 docker compose up -d --build --scale worker=2
 
+# Optional: 16 MiB chunks instead of 5 MiB; settings need no image rebuild (see Configuration)
+# LOGGRID_CHUNK_MB=16 docker compose up -d --scale worker=2
+
 # 3. Start an analysis (single file or entire directory)
 curl -X POST http://localhost:8080/api/search \
   -H "Content-Type: application/json" \
@@ -113,6 +116,33 @@ curl -s http://localhost:8080/api/status/0 | python3 -m json.tool
 
 # 5. View live cluster logs
 docker compose logs -f
+```
+
+### 3. Configuration
+
+The Master and the Worker read their settings from environment variables when they start, so a setting can be changed without rebuilding the image. The defaults are written once, in `MasterConfig` (`NetServer/src/MasterConfig.hpp`) and `WorkerConfig` (`NetClient/src/WorkerConfig.hpp`); the variable names are in `EnvConfig::Names` (`NetCommon/include/EnvConfig.hpp`).
+
+| Variable | Read by | Default | Allowed values |
+|---|---|---|---|
+| `LOGGRID_MASTER_PORT` | Master and Worker | `60000` | 1–65535; the port the Master listens on and the Worker connects to |
+| `LOGGRID_HTTP_PORT` | Master | `8080` | 1–65535; port of the HTTP API |
+| `LOGGRID_CHUNK_MB` | Master | `5` | 1–4096; chunk size in MiB |
+| `LOGGRID_INPUT_DIR` | Master | `/app/data` | root directory of input files; `path` in `POST /api/search` is resolved inside it |
+| `LOGGRID_OUTPUT_DIR` | Master | `/data/loggrid` | root directory for session output; `outputDir` is resolved inside it |
+| `LOGGRID_MASTER_HOST` | Worker | `master-node` | host name or address of the Master; the default is the Docker Compose service name |
+| `LOGGRID_WORKER_THREADS` | Worker | auto | 0–256; 0 or not set means the machine's logical CPUs − 1 |
+| `LOGGRID_WORKER_CPUS` | Docker Compose only | no limit | CPU limit per Worker container (`cpus`); 0 means no limit |
+
+- A variable that is not set or is empty gives the default.
+- A numeric value that is not a whole number or is outside its range stops the process at start with exit code 1 and a message such as `[MASTER] Invalid configuration: LOGGRID_CHUNK_MB="0" is not a number in [1, 4096]`. This applies to every numeric variable except `LOGGRID_WORKER_THREADS`, which still falls back to auto with a warning.
+- `docker-compose.yml` passes a variable to a container only when it is set on the host, so the program's own default applies otherwise. Two exceptions repeat the defaults in the file: the port mappings, which need a number and must match `MasterConfig`, and `LOGGRID_INPUT_DIR` and `LOGGRID_OUTPUT_DIR`, which are set to the container paths of the mounted volumes.
+
+To run without Docker, point the Worker at the local Master and the Master at host directories:
+
+```bash
+cmake -B build -G Ninja && cmake --build build
+LOGGRID_INPUT_DIR=/data/logs LOGGRID_OUTPUT_DIR=/tmp/loggrid ./build/NetServer/NetServerApp
+LOGGRID_MASTER_HOST=127.0.0.1 ./build/NetClient/NetClientApp    # in another terminal
 ```
 
 ---
