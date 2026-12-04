@@ -3,25 +3,22 @@
 #include <thread>
 
 #include "WorkerClient.hpp"
-
-// #define LOCAL_RUN
-#define DOCKER_RUN
-
-#define LOOPBACK "127.0.0.1"
-#define DOCKER_MASTER_IP "master-node"
+#include "WorkerConfig.hpp"
 
 using namespace std::literals::chrono_literals;
 
 int main() {
+    WorkerConfig config;
+    try {
+        config = LoadWorkerConfigFromEnv();
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[WORKER] Invalid configuration: " << e.what() << "\n";
+        return 1;
+    }
+    
     WorkerClient worker;
-
-#ifdef DOCKER_RUN
-    worker.Connect(DOCKER_MASTER_IP, 60000);
-#elif defined(LOCAL_RUN)
-    worker.Connect(LOOPBACK, 60000);
-#else
-    ASSERT("No build enviroment was defined")
-#endif
+    worker.Connect(config.masterHost, config.masterPort);
 
     std::cout << "[WORKER] Connecting to the server...\n";
 
