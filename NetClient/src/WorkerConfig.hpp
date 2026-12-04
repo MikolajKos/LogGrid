@@ -35,12 +35,12 @@ struct WorkerConfig {
 inline WorkerConfig LoadWorkerConfigFromEnv() {
     WorkerConfig config;
 
-    if (const char* masterHost = std::getenv("LOGGRID_MASTER_HOST"); masterHost && *masterHost != '\0')
+    if (const char* masterHost = std::getenv(EnvConfig::Names::kMasterHost); masterHost && *masterHost != '\0')
         config.masterHost = masterHost;
     
     // The range check keeps the port within uint16_t, so the cast is lossless
     config.masterPort = static_cast<uint16_t>(
-        EnvConfig::ReadEnvNumber("LOGGRID_MASTER_PORT", config.masterPort, 1, 65535));
+        EnvConfig::ReadEnvNumber(EnvConfig::Names::kMasterPort, config.masterPort, 1, 65535));
 
     return config;
 }
