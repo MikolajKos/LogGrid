@@ -5,6 +5,7 @@ add_executable(LogGridTests
     test_worker_client.cpp
     test_telemetry_parser.cpp
     test_telemetry_stats.cpp
+    test_env_config.cpp
 
     ${CMAKE_SOURCE_DIR}/NetClient/src/WorkerClient.cpp
 )
