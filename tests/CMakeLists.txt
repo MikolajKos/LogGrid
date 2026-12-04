@@ -6,6 +6,7 @@ add_executable(LogGridTests
     test_telemetry_parser.cpp
     test_telemetry_stats.cpp
     test_env_config.cpp
+    test_process_config.cpp
 
     ${CMAKE_SOURCE_DIR}/NetClient/src/WorkerClient.cpp
 )
@@ -20,6 +21,7 @@ target_link_libraries(LogGridTests
 target_include_directories(LogGridTests
     PRIVATE
     ${CMAKE_SOURCE_DIR}/NetClient/src
+    ${CMAKE_SOURCE_DIR}/NetServer/src   # MasterConfig.hpp (header only)
 )
 
 include(GoogleTest)
