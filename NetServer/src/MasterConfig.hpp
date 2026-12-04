@@ -17,11 +17,11 @@
 struct MasterConfig {
     static constexpr uint64_t kMiB = 1024 * 1024;
 
-    uint16_t tcpPort = 60000;                       /**< Port for Worker connections (LOGGRID_MASTER_PORT). */
-    uint16_t httpPort = 8080;                       /**< Port of the HTTP API (LOGGRID_HTTP_PORT). */
-    uint64_t chunkSize = 5 * kMiB;                  /**< Chunk size in bytes, greater than 0 (LOGGRID_CHUNK_MB, in MiB). */
-    std::string inputDir = "/app/data";             /**< Root directory of input files (LOGGRID_INPUT_DIR). */
-    std::string outputDir = "/data/loggrid";        /**< Root directory for session output (LOGGRID_OUTPUT_DIR). */
+    uint16_t tcpPort{60000};                        /**< Port for Worker connections (LOGGRID_MASTER_PORT). */
+    uint16_t httpPort{8080};                        /**< Port of the HTTP API (LOGGRID_HTTP_PORT). */
+    uint64_t chunkSize{5 * kMiB};                   /**< Chunk size in bytes, greater than 0 (LOGGRID_CHUNK_MB, in MiB). */
+    std::string inputDir{"/app/data"};              /**< Root directory of input files (LOGGRID_INPUT_DIR). */
+    std::string outputDir{"/data/loggrid"};         /**< Root directory for session output (LOGGRID_OUTPUT_DIR). */
 };
 
 /**
