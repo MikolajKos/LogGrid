@@ -21,12 +21,13 @@ protected:
         std::ofstream logFile(m_path/"in"/"a.log");
         logFile << "1,946684823847,channel_60,0.7188446\n";
 
-        // Set base directories
-        setenv("LOGGRID_INPUT_DIR", (m_path/"in").string().c_str(), 1);
-        setenv("LOGGRID_OUTPUT_DIR", (m_path/"out").string().c_str(), 1);
-
-        // Create master
-        m_master = std::make_unique<MasterServer>(port);
+        // Create master; the test sets every setting itself, without environment variables
+        MasterConfig config;
+        config.tcpPort = port;
+        config.chunkSize = kChunkSize;
+        config.inputDir = (m_path/"in").string();
+        config.outputDir = (m_path/"out").string();
+        m_master = std::make_unique<MasterServer>(config);
         ASSERT_TRUE(m_master->Start());
 
         m_thread = std::jthread([this](std::stop_token stop) {
@@ -84,7 +85,7 @@ protected:
     }
 
 protected:
-    // Must match CHUNK_SIZE in NetServer/src/MasterServer.cpp
+    // Passed to the Master in SetUp, so tests can compute chunk boundaries from it
     static constexpr uint64_t kChunkSize = 5 * 1024 * 1024;
 
     std::unique_ptr<MasterServer> m_master;

@@ -17,6 +17,7 @@ Usage (from the repository root):
     python3 bench/kill_worker.py --dataset ch60.csv --kill-at --repeat 5   # timing runs only
     python3 bench/kill_worker.py --dataset ch60.csv --workers 2 4 --kill-count 1 --worker-cpus 2
     python3 bench/kill_worker.py --dataset ch60.csv --reference ch60.ref.json
+    python3 bench/kill_worker.py --dataset ch60.csv --kill-at --chunk-mb 16   # 16 MiB chunks
 
 The reference is read from --reference, or from <dataset>.ref.json next to the
 data. If that file is missing or older than the data, ref.py is run and its
@@ -39,7 +40,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-MASTER = "http://localhost:8080"
+MASTER = "http://localhost:8080"   # default LOGGRID_HTTP_PORT; main() clears the variable
 DATA_ROOT = Path("/data/logs")      # mounted into the master and workers as /app/data
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REF_SCRIPT = REPO_ROOT / "tools" / "reference" / "ref.py"
@@ -371,7 +372,7 @@ def markdown_table(results):
 
 CSV_FIELDS = [
     "timestamp", "commit", "dataset", "files", "size_mb", "workers", "worker_cpus",
-    "worker_threads", "kill_count", "kill_at", "killed_at_chunk", "reclaimed",
+    "worker_threads", "chunk_mb", "kill_count", "kill_at", "killed_at_chunk", "reclaimed",
     "ref_count", "count", "errors", "failed_chunks", "chunks", "time_s", "ok", "error",
 ]
 
@@ -402,10 +403,11 @@ def environment(context, results):
             if context["worker_cpus"] else "bez limitu CPU")
     threads = (f"{context['worker_threads']} wątków na workera"
                if context["worker_threads"] else "liczba wątków automatyczna")
-    # Chunk count comes from the master, so the line stays true if CHUNK_SIZE changes
+    # Chunk count comes from the master, so the line stays true for any chunk size
     chunks = next((r["chunks"].split("/")[1] for r in results if "chunks" in r), "?")
     return (f"Commit `{context['commit']}`, zbiór `{context['dataset']}`: {context['files']} plików, "
-            f"{context['size_mb']} MB, {chunks} chunków, docker compose na jednej maszynie, "
+            f"{context['size_mb']} MB, {chunks} chunków po {context['chunk_mb']} MiB, "
+            f"docker compose na jednej maszynie, "
             f"{cpus}, {threads}, referencja `tools/reference/ref.py`.")
 
 
@@ -429,6 +431,8 @@ def main():
     parser.add_argument("--worker-threads", type=int,
                         help="threads per worker (LOGGRID_WORKER_THREADS), 0 = auto; default: "
                              "--worker-cpus rounded up, or 0 without a CPU limit")
+    parser.add_argument("--chunk-mb", type=int, default=5,
+                        help="chunk size in MiB (LOGGRID_CHUNK_MB), 1 to 4096 (default: 5)")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument("--csv", help="CSV file for the results "
@@ -445,11 +449,20 @@ def main():
         args.worker_threads = math.ceil(args.worker_cpus) if args.worker_cpus > 0 else 0
     if not 0 <= args.worker_threads <= 256:  # WorkerClient::kMaxThreads
         parser.error("--worker-threads must be from 0 to 256")
+    if not 1 <= args.chunk_mb <= 4096:  # range checked by LoadMasterConfigFromEnv()
+        parser.error("--chunk-mb must be from 1 to 4096")
 
     # Read by docker-compose.yml for every `docker compose up`; set here so a
     # value exported in the shell cannot change the run without being recorded
     os.environ["LOGGRID_WORKER_CPUS"] = f"{args.worker_cpus:g}"
     os.environ["LOGGRID_WORKER_THREADS"] = str(args.worker_threads)
+    os.environ["LOGGRID_CHUNK_MB"] = str(args.chunk_mb)
+    # The script talks to the API at MASTER and the Workers find the Master by its
+    # service name, so the connection settings must keep their defaults: a host or
+    # port exported in the shell (e.g. from the local run in README.md) would break
+    # every run
+    for name in ("LOGGRID_MASTER_HOST", "LOGGRID_MASTER_PORT", "LOGGRID_HTTP_PORT"):
+        os.environ.pop(name, None)
 
     check_dataset(args.dataset)
     reference = load_reference(args.dataset, args.reference)
@@ -464,6 +477,7 @@ def main():
         "size_mb": round(dataset_size_mb(args.dataset)),
         "worker_cpus": args.worker_cpus,
         "worker_threads": args.worker_threads,
+        "chunk_mb": args.chunk_mb,
     }
 
     csv_path = args.csv or (Path(__file__).parent / "results" /

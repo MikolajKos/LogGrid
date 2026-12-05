@@ -10,11 +10,19 @@ void HttpApi::RegisterRoutes(httplib::Server& svr) {
     });
 }
 
-void HttpApi::Start(uint16_t port) {
+bool HttpApi::Start(uint16_t port) {
     RegisterRoutes(m_server);
-    m_thread = std::jthread([this, port]() {
-        m_server.listen("0.0.0.0", port);
-    });
+
+    // Bind in the calling thread, so a busy port is reported to the caller;
+    // a result returned inside the thread would be lost
+    if (!m_server.bind_to_port("0.0.0.0", port)) {
+        return false;
+    }
+
+    // Only the loop that accepts requests runs in the background
+    m_thread = std::jthread([this]() { m_server.listen_after_bind(); });
+
+    return true;
 }
 
 void HttpApi::Stop() {

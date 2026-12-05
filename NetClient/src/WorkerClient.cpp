@@ -8,6 +8,7 @@
 
 #include "WorkerClient.hpp"
 #include "BufferedChunkProcessor.hpp"
+#include "EnvConfig.hpp"
 
 // Constructor with ThreadPool initialization
 WorkerClient::WorkerClient()
@@ -17,7 +18,7 @@ WorkerClient::WorkerClient()
 }
 
 const char* WorkerClient::GetThreadsEnv() {
-    return std::getenv("LOGGRID_WORKER_THREADS");
+    return std::getenv(EnvConfig::Names::kWorkerThreads);
 }
 
 size_t WorkerClient::CalculateThreadCount(const char* envValue, size_t hardwareThreads) {
