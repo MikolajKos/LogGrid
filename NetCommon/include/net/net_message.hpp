@@ -1,7 +1,7 @@
 #ifndef NET_MESSAGE_HPP
 #define NET_MESSAGE_HPP
 
-#include "net_common.hpp"
+#include "net/net_common.hpp"
 
 #include <cstring>
 #include <iostream>

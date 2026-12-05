@@ -6,9 +6,9 @@
 #include <string>
 #include <vector>
 
-#include "TelemetryStats.hpp"
+#include "telemetry/TelemetryStats.hpp"
 
-#include "olc_net.hpp"
+#include "net/olc_net.hpp"
 
 namespace LogSystem {
     inline constexpr int kValueScaleDigits = 10;   // max fraction digits of float32 values in [0.01, 1)

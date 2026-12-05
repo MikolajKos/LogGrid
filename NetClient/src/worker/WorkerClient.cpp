@@ -6,9 +6,9 @@
 #include <string>
 #include <thread>
 
-#include "WorkerClient.hpp"
-#include "BufferedChunkProcessor.hpp"
-#include "EnvConfig.hpp"
+#include "worker/WorkerClient.hpp"
+#include "processing/BufferedChunkProcessor.hpp"
+#include "config/EnvConfig.hpp"
 
 // Constructor with ThreadPool initialization
 WorkerClient::WorkerClient()

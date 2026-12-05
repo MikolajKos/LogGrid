@@ -17,9 +17,9 @@
  *   perf report
  */
 
-#include "BufferedChunkProcessor.hpp"
-#include "FileProcessor.hpp"
-#include "IChunkProcessor.hpp"
+#include "processing/BufferedChunkProcessor.hpp"
+#include "processing/FileProcessor.hpp"
+#include "processing/IChunkProcessor.hpp"
 
 #include <chrono>
 #include <cstdlib>

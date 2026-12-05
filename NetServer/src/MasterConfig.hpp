@@ -1,7 +1,7 @@
 #ifndef MASTER_CONFIG_HPP
 #define MASTER_CONFIG_HPP
 
-#include "EnvConfig.hpp"
+#include "config/EnvConfig.hpp"
 
 #include <cstdint>
 #include <cstdlib>

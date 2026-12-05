@@ -5,7 +5,7 @@
 #include <mutex>
 #include <vector>
 
-#include "ThreadPool.hpp"
+#include "concurrency/ThreadPool.hpp"
 
 struct ThreadPoolTestData {
     size_t inputThreads;

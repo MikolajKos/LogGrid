@@ -7,8 +7,8 @@
 #include <thread>
 #include <mutex>
 
-#include "LogSearchCommon.hpp"
-#include "olc_net.hpp"
+#include "protocol/LogSearchCommon.hpp"
+#include "net/olc_net.hpp"
 
 
 class TestServer : public olc::net::server_interface<LogSystem::LogSearchMsg> {

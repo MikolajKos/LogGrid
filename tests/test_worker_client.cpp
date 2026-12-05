@@ -1,4 +1,4 @@
-#include "WorkerClient.hpp"
+#include "worker/WorkerClient.hpp"
 
 #include <gtest/gtest.h>
 

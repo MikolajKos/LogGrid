@@ -1,4 +1,4 @@
-#include "TelemetryStats.hpp"
+#include "telemetry/TelemetryStats.hpp"
 
 #include <gtest/gtest.h>
 #include <string>

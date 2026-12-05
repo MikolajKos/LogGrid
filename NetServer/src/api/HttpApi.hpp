@@ -1,7 +1,7 @@
 #ifndef HTTP_API_HPP
 #define HTTP_API_HPP
 
-#include "SearchController.hpp"
+#include "api/SearchController.hpp"
 
 #include "httplib.h"
 

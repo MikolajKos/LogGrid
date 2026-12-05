@@ -1,5 +1,5 @@
-#include "LogSearchCommon.hpp"
-#include "SearchController.hpp"
+#include "protocol/LogSearchCommon.hpp"
+#include "api/SearchController.hpp"
 
 using Status = httplib::StatusCode;
 using namespace std::chrono_literals;

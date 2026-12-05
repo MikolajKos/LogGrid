@@ -1,7 +1,7 @@
 #ifndef FAKE_WORKER_HPP
 #define FAKE_WORKER_HPP
 
-#include "LogSearchCommon.hpp"
+#include "protocol/LogSearchCommon.hpp"
 
 #include <chrono>
 #include <optional>

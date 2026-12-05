@@ -1,8 +1,8 @@
 #ifndef SEARCH_CONTROLLER_HPP
 #define SEARCH_CONTROLLER_HPP
 
-#include "ISearchService.hpp"
-#include "LogSearchCommon.hpp"
+#include "engine/ISearchService.hpp"
+#include "protocol/LogSearchCommon.hpp"
 
 #include "httplib.h"
 #include "json.hpp"

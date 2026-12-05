@@ -1,7 +1,7 @@
 #ifndef WORKER_CONFIG_HPP
 #define WORKER_CONFIG_HPP
 
-#include "EnvConfig.hpp"
+#include "config/EnvConfig.hpp"
 
 #include <cstdint>
 #include <cstdlib>

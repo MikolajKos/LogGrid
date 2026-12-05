@@ -4,7 +4,7 @@
 #include <fstream>
 #include <vector>
 
-#include "MasterServer.hpp"
+#include "engine/MasterServer.hpp"
 
 MasterServer::MasterServer(const MasterConfig& config)
     : olc::net::server_interface<LogSystem::LogSearchMsg>(config.tcpPort),

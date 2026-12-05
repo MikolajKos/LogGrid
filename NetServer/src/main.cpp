@@ -4,9 +4,9 @@
 #include <stdexcept>
 #include <thread>
 
-#include "HttpApi.hpp"
+#include "api/HttpApi.hpp"
 #include "MasterConfig.hpp"
-#include "MasterServer.hpp"
+#include "engine/MasterServer.hpp"
 
 using namespace std::literals::chrono_literals;
 

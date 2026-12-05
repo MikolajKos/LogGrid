@@ -1,4 +1,4 @@
-#include "HttpApi.hpp"
+#include "api/HttpApi.hpp"
 
 void HttpApi::RegisterRoutes(httplib::Server& svr) {
     svr.Post("/api/search", [this](const httplib::Request& req, httplib::Response& res) {
