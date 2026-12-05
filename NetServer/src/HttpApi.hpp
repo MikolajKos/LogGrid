@@ -11,8 +11,29 @@ class HttpApi {
 public:
     HttpApi(ISearchService& service): m_controller(service) {};
     void RegisterRoutes(httplib::Server& svr);
-    void Start(uint16_t port);
+    /**
+     * @brief Binds the HTTP port and starts serving requests in a background thread.
+     * @param port Port of the HTTP API.
+     * @return false if the port cannot be bound (e.g. it is in use); the API is then not running.
+     */
+    bool Start(uint16_t port);
+
+    /**
+     * @brief Stops serving requests and releases the port; safe to call before Start().
+     */
     void Stop();
+
+    /**
+     * @brief Stops the server and waits for its thread.
+     *
+     * Members are destroyed after this body in reverse declaration order, so m_server
+     * would go before m_thread is joined; the thread uses m_server until listening
+     * returns, so it is joined here first.
+     */
+    ~HttpApi() {
+        Stop();
+        if (m_thread.joinable()) m_thread.join();
+    }
 private:
     std::jthread m_thread;
     httplib::Server m_server;

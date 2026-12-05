@@ -34,7 +34,11 @@ namespace {
         std::cout << "[MASTER] The server is running and waiting for Workers\n";
 
         HttpApi api(server);
-        api.Start(config.httpPort);
+        
+        if (!api.Start(config.httpPort)) {
+            std::cerr << "[MASTER] Cannot start the API on port: " << config.httpPort << "\n";
+            return 1;
+        }
 
         while (true) {
             server.Update();
