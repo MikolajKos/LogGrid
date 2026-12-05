@@ -5,7 +5,7 @@ Usage: python ref.py <file.csv | directory>
 A directory means all its *.csv files, sorted by name, without subdirectories.
 Output: one JSON line. min_scaled and max_scaled are null when no line is ok.
 
-The line rules are the LogGrid parser's (NetClient/src/TelemetryParser.hpp and
+The line rules are the LogGrid parser's (NetClient/src/processing/TelemetryParser.hpp and
 FileProcessor.hpp), so that every field can be compared with ==.
 """
 

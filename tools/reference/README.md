@@ -31,7 +31,7 @@ When comparing with LogGrid, `count`, `errors`, `sum_scaled`, `min_scaled` and `
 
 ## Line rules
 
-These are the LogGrid parser's rules (`NetClient/src/TelemetryParser.hpp`, `NetClient/src/FileProcessor.hpp`). A change on either side must be made on both.
+These are the LogGrid parser's rules (`NetClient/src/processing/TelemetryParser.hpp`, `NetClient/src/processing/FileProcessor.hpp`). A change on either side must be made on both.
 
 1. A line ends at `\n` or at the end of the file, so a last line without `\n` still counts.
 2. One trailing `\r` is removed.
