@@ -1,4 +1,4 @@
-#include "EnvConfig.hpp"
+#include "config/EnvConfig.hpp"
 
 #include <cstdlib>
 #include <gtest/gtest.h>

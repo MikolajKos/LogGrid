@@ -3,9 +3,9 @@
 
 #include <functional>
 
-#include "net_common.hpp"
-#include "net_message.hpp"
-#include "net_tsqueue.hpp"
+#include "net/net_common.hpp"
+#include "net/net_message.hpp"
+#include "net/net_tsqueue.hpp"
 
 namespace olc 
 {

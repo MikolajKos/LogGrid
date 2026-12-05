@@ -120,7 +120,7 @@ docker compose logs -f
 
 ### 3. Configuration
 
-The Master and the Worker read their settings from environment variables when they start, so a setting can be changed without rebuilding the image. The defaults are written once, in `MasterConfig` (`NetServer/src/MasterConfig.hpp`) and `WorkerConfig` (`NetClient/src/WorkerConfig.hpp`); the variable names are in `EnvConfig::Names` (`NetCommon/include/EnvConfig.hpp`).
+The Master and the Worker read their settings from environment variables when they start, so a setting can be changed without rebuilding the image. The defaults are written once, in `MasterConfig` (`NetServer/src/MasterConfig.hpp`) and `WorkerConfig` (`NetClient/src/WorkerConfig.hpp`); the variable names are in `EnvConfig::Names` (`NetCommon/include/config/EnvConfig.hpp`).
 
 | Variable | Read by | Default | Allowed values |
 |---|---|---|---|
@@ -330,49 +330,67 @@ On Ubuntu, `perf` needs `sudo sysctl kernel.perf_event_paranoid=1` to record as 
 ├── bench
 │   ├── kill_worker.py               # Benchmark and kill -9 check against the reference program
 │   ├── plot_kill_worker.py          # Chart of session times from result CSV files
-│   ├── profile_chunk.cpp            # Single-threaded chunk processor run for profiling
+│   ├── plot_profile.py              # Chart of a profile_chunk perf profile by component
+│   ├── profile_chunk.cpp            # Single-threaded chunk processor run for profiling (links LogGridWorker)
 │   └── results/                     # CSV results, charts and reports
 ├── docker-compose.yml
 ├── Dockerfile
 ├── NetClient                        # Worker node
+│   ├── CMakeLists.txt               # LogGridWorker library (all but main.cpp) and NetClientApp
 │   └── src
-│       ├── BufferedChunkProcessor.hpp # Chunk processing used by the Worker: 64 KiB blocks, lines as views
-│       ├── FileProcessor.hpp        # Earlier chunk processing with std::getline, kept for comparison
-│       ├── IChunkProcessor.hpp      # Interface for chunk processing implementations
-│       ├── TelemetryParser.hpp      # CSV line → fixed-point value (value × 10^10)
-│       ├── ThreadPool.hpp           # Custom fixed-size thread pool
-│       ├── WorkerClient.hpp/cpp     # ASIO client, task dispatch loop
-│       └── main.cpp
-├── NetCommon                        # Shared types and networking primitives
+│       ├── main.cpp
+│       ├── WorkerConfig.hpp         # Worker settings from environment variables
+│       ├── worker
+│       │   └── WorkerClient.hpp/cpp # ASIO client, task dispatch to the thread pool
+│       ├── processing               # Reading and computing one chunk
+│       │   ├── IChunkProcessor.hpp  # Interface for chunk processing implementations
+│       │   ├── BufferedChunkProcessor.hpp # Used by the Worker: 64 KiB blocks, lines as views
+│       │   ├── FileProcessor.hpp    # Earlier version with std::getline, kept for comparison
+│       │   └── TelemetryParser.hpp  # CSV line → fixed-point value (value × 10^10)
+│       └── concurrency
+│           └── ThreadPool.hpp       # Custom fixed-size thread pool
+├── NetCommon                        # Shared by the Master and the Worker (header-only)
 │   └── include
-│       ├── ISearchService.hpp       # Service interface (SearchConfig, SearchStatus)
-│       ├── LogSearchCommon.hpp      # Binary protocol structs (TaskPayload, ChunkResult), kValueScaleDigits
-│       ├── TelemetryStats.hpp       # Mergeable statistics: Add, AddError, Merge
-│       ├── net_client.hpp
-│       ├── net_common.hpp
-│       ├── net_connection.hpp
-│       ├── net_message.hpp
-│       ├── net_server.hpp
-│       ├── net_tsqueue.hpp
-│       └── olc_net.hpp              # ASIO networking layer (connection, server, client, tsqueue)
+│       ├── net                      # ASIO networking layer (olc::net)
+│       │   ├── olc_net.hpp          # Includes the whole layer
+│       │   ├── net_client.hpp
+│       │   ├── net_common.hpp
+│       │   ├── net_connection.hpp
+│       │   ├── net_message.hpp
+│       │   ├── net_server.hpp
+│       │   └── net_tsqueue.hpp
+│       ├── protocol
+│       │   └── LogSearchCommon.hpp  # Message types, TaskPayload, ChunkResult, kValueScaleDigits
+│       ├── telemetry
+│       │   └── TelemetryStats.hpp   # Mergeable statistics: Add, AddError, Merge
+│       └── config
+│           └── EnvConfig.hpp        # Variable names and parsing of numeric settings
 ├── NetServer                        # Master node
+│   ├── CMakeLists.txt               # LogGridMaster library (all but main.cpp) and NetServerApp
 │   └── src
-│       ├── HttpApi.hpp/cpp          # HTTP transport — route registration, jthread lifecycle
-│       ├── SearchController.hpp/cpp # Adapter — HTTP ↔ ISearchService, session map
-│       ├── MasterServer.hpp/cpp     # Domain logic — dispatch, fault tolerance, aggregation
-│       └── main.cpp
+│       ├── main.cpp
+│       ├── MasterConfig.hpp         # Master settings from environment variables
+│       ├── engine                   # Chunks, task assignment, failure recovery, sessions
+│       │   ├── ISearchService.hpp   # Service interface (SearchConfig, SearchStatus)
+│       │   └── MasterServer.hpp/cpp # Dispatch, fault tolerance, aggregation
+│       └── api                      # HTTP and JSON
+│           ├── HttpApi.hpp/cpp      # HTTP transport: route registration, jthread lifecycle
+│           └── SearchController.hpp/cpp # Adapter: HTTP ↔ ISearchService
 ├── tests
 │   ├── test_file_processor.cpp      # Unit tests — chunk boundaries, stats per chunk
 │   ├── test_telemetry_parser.cpp    # Unit tests — value parsing, field count, overflow
 │   ├── test_telemetry_stats.cpp     # Unit tests — Add, Merge, overflow
 │   ├── test_thread_pool.cpp         # Unit tests — parametrized, FIFO ordering
 │   ├── test_worker_client.cpp       # Unit tests — thread count edge cases
+│   ├── test_env_config.cpp          # Unit tests — parsing numeric environment settings
+│   ├── test_process_config.cpp      # Unit tests — Master and Worker settings from the environment
 │   ├── test_worker_integration.cpp  # Integration tests — real TCP end-to-end
 │   ├── test_master_integration.cpp  # Integration tests — Master dispatch and recovery
 │   ├── FakeWorker.hpp               # Scripted Worker for Master tests
 │   └── TestServer.hpp               # Minimal Master for Worker tests
 ├── tools
-│   └── generator                    # ESA-ADB channel → telemetry CSV (gen.py)
+│   ├── generator                    # ESA-ADB channel → telemetry CSV (gen.py)
+│   └── reference                    # Reference statistics for comparison (ref.py)
 └── external
     ├── asio/                        # Standalone ASIO
     ├── httplib.h                    # cpp-httplib (header-only)

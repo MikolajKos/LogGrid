@@ -11,9 +11,9 @@
 #include <unordered_set>
 
 #include "MasterConfig.hpp"
-#include "olc_net.hpp"
-#include "ISearchService.hpp"
-#include "LogSearchCommon.hpp"
+#include "net/olc_net.hpp"
+#include "engine/ISearchService.hpp"
+#include "protocol/LogSearchCommon.hpp"
 
 /**
  * @struct SearchSession

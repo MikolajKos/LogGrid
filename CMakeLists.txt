@@ -93,6 +93,15 @@ if(ENABLE_COVERAGE)
     target_compile_options(LogGridIntegrationTests PRIVATE --coverage)
     target_link_options(LogGridIntegrationTests    PRIVATE --coverage)
 
+    # WorkerClient.cpp, MasterServer.cpp and the HTTP layer are compiled in these
+    # libraries, not in the test executables, so they need the flag themselves.
+    # PUBLIC link option: every program linking an instrumented library (also
+    # NetServerApp, NetClientApp, profile_chunk) needs the gcov runtime
+    target_compile_options(LogGridWorker PRIVATE --coverage)
+    target_link_options(LogGridWorker    PUBLIC  --coverage)
+    target_compile_options(LogGridMaster PRIVATE --coverage)
+    target_link_options(LogGridMaster    PUBLIC  --coverage)
+
     set(COVERAGE_DIR "${CMAKE_BINARY_DIR}/coverage")
 
     add_custom_target(coverage

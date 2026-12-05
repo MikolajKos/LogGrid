@@ -1,7 +1,7 @@
 #ifndef NET_TSQUEUE_HPP
 #define NET_TSQUEUE_HPP
 
-#include "net_common.hpp"
+#include "net/net_common.hpp"
 
 #include <deque>
 #include <mutex>

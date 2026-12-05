@@ -1,10 +1,10 @@
 #ifndef WORKER_CLIENT_HPP
 #define WORKER_CLIENT_HPP
 
-#include "IChunkProcessor.hpp"
-#include "LogSearchCommon.hpp"
-#include "olc_net.hpp"
-#include "ThreadPool.hpp"
+#include "processing/IChunkProcessor.hpp"
+#include "protocol/LogSearchCommon.hpp"
+#include "net/olc_net.hpp"
+#include "concurrency/ThreadPool.hpp"
 
 #include <atomic>
 #include <memory>

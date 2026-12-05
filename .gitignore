@@ -1,5 +1,6 @@
 .vscode/
 Todo/
+coverage-html/
 
 # Prerequisites
 *.d

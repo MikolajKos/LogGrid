@@ -1,8 +1,8 @@
 #ifndef I_CHUNK_PROCESSOR_HPP
 #define I_CHUNK_PROCESSOR_HPP
 
-#include "LogSearchCommon.hpp"
-#include "TelemetryParser.hpp"
+#include "protocol/LogSearchCommon.hpp"
+#include "processing/TelemetryParser.hpp"
 
 // Every implementation parses values with TelemetryParser at LogSystem::kValueScaleDigits,
 // so the parser's power table must give the same scale as the rest of the system

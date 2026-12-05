@@ -1,10 +1,10 @@
 #ifndef FILE_PROCESSOR_HPP
 #define FILE_PROCESSOR_HPP
 
-#include "IChunkProcessor.hpp"
-#include "LogSearchCommon.hpp"
-#include "TelemetryParser.hpp"
-#include "TelemetryStats.hpp"
+#include "processing/IChunkProcessor.hpp"
+#include "protocol/LogSearchCommon.hpp"
+#include "processing/TelemetryParser.hpp"
+#include "telemetry/TelemetryStats.hpp"
 
 #include <fstream>
 #include <iostream>

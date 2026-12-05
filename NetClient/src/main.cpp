@@ -2,7 +2,7 @@
 #include <iostream>
 #include <thread>
 
-#include "WorkerClient.hpp"
+#include "worker/WorkerClient.hpp"
 #include "WorkerConfig.hpp"
 
 using namespace std::literals::chrono_literals;

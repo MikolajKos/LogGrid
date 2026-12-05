@@ -1,10 +1,10 @@
 #ifndef NET_CLIENT_HPP
 #define NET_CLIENT_HPP
 
-#include "net_common.hpp"
-#include "net_message.hpp"
-#include "net_tsqueue.hpp"
-#include "net_connection.hpp"
+#include "net/net_common.hpp"
+#include "net/net_message.hpp"
+#include "net/net_tsqueue.hpp"
+#include "net/net_connection.hpp"
 
 #include <thread>
 

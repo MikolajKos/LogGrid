@@ -1,8 +1,8 @@
 #ifndef I_SEARCH_SERVICE_HPP
 #define I_SEARCH_SERVICE_HPP
 
-#include "LogSearchCommon.hpp"
-#include "TelemetryStats.hpp"
+#include "protocol/LogSearchCommon.hpp"
+#include "telemetry/TelemetryStats.hpp"
 
 #include <future>
 #include <optional>

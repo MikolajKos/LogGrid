@@ -5,7 +5,7 @@
 #include <memory>
 
 #include "TestServer.hpp"
-#include "WorkerClient.hpp"
+#include "worker/WorkerClient.hpp"
 
 class WorkerClientMsgIntegrationTest : public ::testing::Test {
 protected:

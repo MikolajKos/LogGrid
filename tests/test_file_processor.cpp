@@ -6,8 +6,8 @@
 #include <string>
 #include <vector>
 
-#include "BufferedChunkProcessor.hpp"
-#include "FileProcessor.hpp"
+#include "processing/BufferedChunkProcessor.hpp"
+#include "processing/FileProcessor.hpp"
 
 namespace {
     // Expected values below are written for this scale

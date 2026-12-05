@@ -1,9 +1,9 @@
 #ifndef BUFFERED_CHUNK_PROCESSOR_HPP
 #define BUFFERED_CHUNK_PROCESSOR_HPP
 
-#include "IChunkProcessor.hpp"
-#include "LogSearchCommon.hpp"
-#include "TelemetryParser.hpp"
+#include "processing/IChunkProcessor.hpp"
+#include "protocol/LogSearchCommon.hpp"
+#include "processing/TelemetryParser.hpp"
 
 #include <cstddef>
 #include <cstdint>

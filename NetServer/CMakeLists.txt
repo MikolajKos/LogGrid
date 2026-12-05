@@ -1,19 +1,24 @@
 find_package(Threads REQUIRED)
 
-add_executable(NetServerApp 
-    src/main.cpp 
-    src/MasterServer.cpp
-    src/HttpApi.cpp
-    src/SearchController.cpp
+# Everything of the Master except main(), so the tests link the same code as the program
+add_library(LogGridMaster STATIC
+    src/engine/MasterServer.cpp
+    src/api/HttpApi.cpp
+    src/api/SearchController.cpp
 )
 
-target_link_libraries(NetServerApp
-    PRIVATE
+# PUBLIC: targets linking LogGridMaster get these include paths and libraries too
+target_include_directories(LogGridMaster
+    PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src     # "engine/...", "api/...", "MasterConfig.hpp"
+    ${CMAKE_SOURCE_DIR}/external        # httplib.h and json.hpp, used in public headers
+)
+
+target_link_libraries(LogGridMaster
+    PUBLIC
     NetCommon
     Threads::Threads
 )
 
-target_include_directories(NetServerApp
-    PRIVATE
-    ${CMAKE_SOURCE_DIR}/external
-)
+add_executable(NetServerApp src/main.cpp)
+target_link_libraries(NetServerApp PRIVATE LogGridMaster)
