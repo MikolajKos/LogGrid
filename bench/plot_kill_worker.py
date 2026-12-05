@@ -72,7 +72,24 @@ def load_runs(paths):
 
 
 # Settings that must match across --compare files, so a bar differs only by the code
-SETUP_KEYS = ("dataset", "size_mb", "workers", "worker_cpus", "worker_threads")
+SETUP_KEYS = ("dataset", "size_mb", "workers", "worker_cpus", "worker_threads", "chunk_mb")
+
+# Files written before kill_worker.py recorded the chunk size have no chunk_mb column;
+# all of them were measured with the fixed 5 MiB chunks
+LEGACY_CHUNK_MB = "5"
+
+
+def chunk_mb(row):
+    """Chunk size of a run; the default only for files without the column.
+
+    An empty value in a file that has the column (e.g. an ERROR row) stays empty,
+    so it is not mistaken for a 5 MiB run.
+    """
+    return row["chunk_mb"] if "chunk_mb" in row else LEGACY_CHUNK_MB
+
+
+def setup(row):
+    return tuple(chunk_mb(row) if k == "chunk_mb" else row.get(k, "") for k in SETUP_KEYS)
 
 
 def load_compare(pairs):
@@ -94,7 +111,7 @@ def load_compare(pairs):
                 continue
             times.append(float(r["time_s"]))
             commits.add(r["commit"])
-            setups.setdefault(tuple(r.get(k, "") for k in SETUP_KEYS), set()).add(label)
+            setups.setdefault(setup(r), set()).add(label)
             meta = meta or r
         columns.append((label, times, ", ".join(sorted(commits))))
     if len(setups) > 1:
@@ -156,6 +173,7 @@ def render(columns, meta, skipped, title, scenario, compare):
     out.append(f'<text x="{left}" y="58" font-size="13" class="muted">'
                f'{escape(meta["dataset"])}, {meta["size_mb"]} MB, {meta["workers"]} Workers × '
                f'{float(meta["worker_cpus"]):g} CPU × {meta["worker_threads"]} threads, '
+               f'{chunk_mb(meta)} MiB chunks, '
                f'{scenario}{runs}</text>')
     out.append(f'<text x="{left}" y="76" font-size="13" class="muted">'
                f'Bar: mean, whiskers: ± one standard deviation; the first run of each series is left out</text>')
