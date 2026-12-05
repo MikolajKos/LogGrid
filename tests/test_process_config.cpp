@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <stdexcept>
+#include <string>
 
 /**
  * @brief Clears every LogGrid environment variable before and after each test.
@@ -93,4 +94,21 @@ TEST_F(ProcessConfigTest, WorkerInvalidPortThrows) {
     setenv(EnvConfig::Names::kMasterPort, "abc", 1);
 
     EXPECT_THROW(LoadWorkerConfigFromEnv(), std::invalid_argument);
+}
+
+// Only the Worker port is set, to the default HTTP port 8080: both servers would bind 8080.
+// The message must name both variables and the port (std::string, not pointer arithmetic).
+TEST_F(ProcessConfigTest, MasterSamePortForWorkersAndHttpThrows) {
+    setenv(EnvConfig::Names::kMasterPort, "8080", 1);
+
+    try {
+        LoadMasterConfigFromEnv();
+        ADD_FAILURE() << "LoadMasterConfigFromEnv did not throw for the same port";
+    }
+    catch (const std::invalid_argument& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find(EnvConfig::Names::kMasterPort), std::string::npos) << message;
+        EXPECT_NE(message.find(EnvConfig::Names::kHttpPort), std::string::npos) << message;
+        EXPECT_NE(message.find("8080"), std::string::npos) << message;
+    }
 }

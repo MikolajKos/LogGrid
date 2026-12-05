@@ -32,6 +32,8 @@ struct MasterConfig {
  * @return The settings to pass to MasterServer and HttpApi.
  * @throws std::invalid_argument if a numeric variable is set to a value outside its
  *         range (ports 1–65535, LOGGRID_CHUNK_MB 1–4096); the message names the variable.
+ * @throws std::invalid_argument if LOGGRID_MASTER_PORT and LOGGRID_HTTP_PORT give the
+ *         same port, also when only one of them is set and equals the other's default.
  */
 inline MasterConfig LoadMasterConfigFromEnv() {
     MasterConfig config;
@@ -41,6 +43,13 @@ inline MasterConfig LoadMasterConfigFromEnv() {
         EnvConfig::ReadEnvNumber(EnvConfig::Names::kMasterPort, config.tcpPort, 1, 65535));
     config.httpPort = static_cast<uint16_t>(
         EnvConfig::ReadEnvNumber(EnvConfig::Names::kHttpPort, config.httpPort, 1, 65535));
+
+    // Both servers would bind the same port and the second one would fail at start
+    if (config.tcpPort == config.httpPort) {
+        throw std::invalid_argument(std::string(EnvConfig::Names::kMasterPort) + " and "
+                                    + EnvConfig::Names::kHttpPort + " are both "
+                                    + std::to_string(config.tcpPort) + "; they must differ");
+    }
 
     // At most 4096 MiB, so the product stays far below the uint64_t limit
     config.chunkSize = EnvConfig::ReadEnvNumber(EnvConfig::Names::kChunkMb, config.chunkSize / MasterConfig::kMiB, 1, 4096)
