@@ -179,7 +179,7 @@ python3 bench/kill_worker.py --dataset ch60.csv --kill-at --repeat 5
 python3 bench/kill_worker.py --dataset ch60.csv --workers 4 --worker-cpus 2 --kill-count 2 --kill-at 0.5
 ```
 
-With `--worker-cpus`, the script sets the Worker thread count to the CPU limit rounded up; `--worker-threads N` sets another value. Both are saved in every CSV row.
+With `--worker-cpus`, the script sets the Worker thread count to the CPU limit rounded up; `--worker-threads N` sets another value. `--chunk-mb N` sets the chunk size (default 5 MiB). All three are saved in every CSV row (`chunk_mb` only in files written after the option was added; older files used fixed 5 MiB chunks). The script clears `LOGGRID_MASTER_HOST`, `LOGGRID_MASTER_PORT` and `LOGGRID_HTTP_PORT` before starting the cluster, so a value exported in the shell cannot change a run.
 
 Run it from the repository root. `--dataset` is a file, or a directory of `*.csv` files without subdirectories, under `/data/logs`. The reference is read from `--reference`, or from `<dataset>.ref.json` next to the data; if that file is missing, older than the data or in an old format, `ref.py` is run and its output saved there. On a fast machine without a CPU limit, a 600 MB dataset is analyzed in under a second, so a Worker often finishes its tasks before `docker kill` takes effect and the run is INVALID; use `--worker-cpus` or a larger dataset for kill runs. These runs measure one local machine; timings are for relative comparisons.
 
