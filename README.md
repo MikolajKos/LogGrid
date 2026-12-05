@@ -135,6 +135,9 @@ The Master and the Worker read their settings from environment variables when th
 
 - A variable that is not set or is empty gives the default.
 - A numeric value that is not a whole number or is outside its range stops the process at start with exit code 1 and a message such as `[MASTER] Invalid configuration: LOGGRID_CHUNK_MB="0" is not a number in [1, 4096]`. This applies to every numeric variable except `LOGGRID_WORKER_THREADS`, which still falls back to auto with a warning.
+- `LOGGRID_MASTER_PORT` and `LOGGRID_HTTP_PORT` must differ, also when only one is set and equals the other's default: `LOGGRID_MASTER_PORT=8080` alone stops the Master with exit code 1.
+- The Master also exits with code 1 when it cannot bind the Worker port or the HTTP port, e.g. because another process uses it.
+- The Worker exits with code 1 when the Master's host name cannot be resolved, when the connection is refused, or when the connection is lost during work. Exit code 0 is only for the end of the job sent by the Master (`Server_JobFinished`), which the current Master never sends, so a running Worker always ends with code 1.
 - `docker-compose.yml` passes a variable to a container only when it is set on the host, so the program's own default applies otherwise. Two exceptions repeat the defaults in the file: the port mappings, which need a number and must match `MasterConfig`, and `LOGGRID_INPUT_DIR` and `LOGGRID_OUTPUT_DIR`, which are set to the container paths of the mounted volumes.
 
 To run without Docker, point the Worker at the local Master and the Master at host directories:
