@@ -4,6 +4,7 @@
 #include "engine/ISessionObserver.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -15,11 +16,10 @@ public:
 
     void Attach(std::shared_ptr<ISessionObserver> observer);
     void Detach(const std::shared_ptr<ISessionObserver>& observer);
-    void NotifySessionStarted(const uint64_t sessionId, const SessionClock::time_point at);
-
+    void Notify(const std::function<void(ISessionObserver&)>& action) const;
 private:
     std::vector<std::shared_ptr<ISessionObserver>> m_observers;
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
 };
 
 #endif // SESSION_OBSERVER_LIST_HPP
