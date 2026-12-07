@@ -6,11 +6,12 @@
 
 #include "engine/MasterServer.hpp"
 
-MasterServer::MasterServer(const MasterConfig& config)
+MasterServer::MasterServer(const MasterConfig& config, std::vector<std::shared_ptr<ISessionObserver>> observers)
     : olc::net::server_interface<LogSystem::LogSearchMsg>(config.tcpPort),
       m_chunkSize(config.chunkSize),
       m_base_dir(config.outputDir),
-      m_input_dir(config.inputDir) {
+      m_input_dir(config.inputDir),
+      m_sessionObservers(std::move(observers)) {
     if (m_chunkSize == 0)
         throw std::invalid_argument("MasterServer: chunk size must be greater than 0");
 }

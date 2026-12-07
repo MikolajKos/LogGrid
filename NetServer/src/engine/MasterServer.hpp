@@ -9,10 +9,12 @@
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+#include "engine/ISearchService.hpp"
+#include "engine/SessionObserverList.hpp"
 #include "MasterConfig.hpp"
 #include "net/olc_net.hpp"
-#include "engine/ISearchService.hpp"
 #include "protocol/LogSearchCommon.hpp"
 
 /**
@@ -50,7 +52,7 @@ public:
      * @throws std::invalid_argument if config.chunkSize is 0, which would split a file
      *         into chunks forever.
      */
-    explicit MasterServer(const MasterConfig& config);
+    explicit MasterServer(const MasterConfig& config, std::vector<std::shared_ptr<ISessionObserver>> observers = {});
     
     /**
      * @brief Virtual destructor to ensure polymorphic cleanup via ISearchService pointers.
@@ -310,6 +312,7 @@ private:
 
     std::string m_base_dir; /**< Root output storage sandbox directory for LogGrid session files (e.g. /data/loggrid). */
     std::string m_input_dir; /**< Root input directory where logs are stored */
+    SessionObserverList m_sessionObservers;
 };
 
 #endif // MASTER_SERVER_HPP
