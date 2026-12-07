@@ -27,14 +27,14 @@ void SessionObserverList::Detach(const std::shared_ptr<ISessionObserver>& observ
     m_observers.erase(it);
 }
 
-void SessionObserverList::NotifySessionStarted(const uint64_t sessionId, const SessionClock::time_point at) {
+void SessionObserverList::Notify(const std::function<void(ISessionObserver&)>& action) const {
     std::vector<std::shared_ptr<ISessionObserver>> snapshot;
-    {    
+    {
         std::lock_guard<std::mutex> lock(m_mutex);
         snapshot = m_observers;
     }
-    
+
     for (const auto& obs : snapshot) {
-        obs->OnSessionStarted(sessionId, at);
+        action(*obs);
     }
 }
