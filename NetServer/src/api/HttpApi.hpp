@@ -2,6 +2,8 @@
 #define HTTP_API_HPP
 
 #include "api/SearchController.hpp"
+#include "engine/ISearchService.hpp"
+#include "metrics/ISessionMetricsProvider.hpp"
 
 #include "httplib.h"
 
@@ -9,7 +11,7 @@
 
 class HttpApi {
 public:
-    HttpApi(ISearchService& service): m_controller(service) {};
+    HttpApi(ISearchService& service, const ISessionMetricsProvider& metricsProvider): m_controller(service, metricsProvider) {};
     void RegisterRoutes(httplib::Server& svr);
     /**
      * @brief Binds the HTTP port and starts serving requests in a background thread.
