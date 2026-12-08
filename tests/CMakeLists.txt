@@ -7,6 +7,7 @@ add_executable(LogGridTests
     test_telemetry_stats.cpp
     test_env_config.cpp
     test_process_config.cpp
+    test_session_observers.cpp
 )
 
 # The libraries bring their include paths and NetCommon with them
