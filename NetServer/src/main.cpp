@@ -1,12 +1,14 @@
 #include <chrono>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 
 #include "api/HttpApi.hpp"
-#include "MasterConfig.hpp"
 #include "engine/MasterServer.hpp"
+#include "MasterConfig.hpp"
+#include "metrics/SessionMetricsObserver.hpp"
 
 using namespace std::literals::chrono_literals;
 
@@ -26,14 +28,16 @@ namespace {
         std::cout << "[MASTER] Starting the server on port " << config.tcpPort
                   << ", chunk size " << config.chunkSize / MasterConfig::kMiB << " MiB...\n";
 
-        MasterServer server(config);
+        const auto metrics = std::make_shared<SessionMetricsObserver>();
+
+        MasterServer server(config, {metrics});
         if (!server.Start()) {
             std::cerr << "[MASTER] Cannot start listening for Workers on port " << config.tcpPort << "\n";
             return 1;
         }
         std::cout << "[MASTER] The server is running and waiting for Workers\n";
 
-        HttpApi api(server);
+        HttpApi api(server, *metrics);
         
         if (!api.Start(config.httpPort)) {
             std::cerr << "[MASTER] Cannot start the API on port: " << config.httpPort << "\n";

@@ -1,5 +1,10 @@
-#include "protocol/LogSearchCommon.hpp"
 #include "api/SearchController.hpp"
+#include "metrics/SessionMetrics.hpp"
+#include "protocol/LogSearchCommon.hpp"
+
+#include <chrono>
+#include <optional>
+#include <string>
 
 using Status = httplib::StatusCode;
 using namespace std::chrono_literals;
@@ -73,6 +78,18 @@ namespace {
 
         return json;
     }
+
+    nlohmann::json MetricsToJson(const std::optional<SessionMetrics>& metrics) {
+        if (!metrics) return nullptr;
+
+        const auto durationMs = metrics->Duration();
+
+        nlohmann::json json = {
+            { "durationMs", durationMs ? nlohmann::json(durationMs->count()) : nlohmann::json(nullptr) }
+        };
+
+        return json;
+    }
 }
 
 void SearchController::HandleGetSearch(const httplib::Request& req, httplib::Response& res) {
@@ -87,13 +104,16 @@ void SearchController::HandleGetSearch(const httplib::Request& req, httplib::Res
         if (optStatus) {
             SearchStatus session = *optStatus;
             
+            auto metrics = m_metricsProvider.GetMetrics(sessionId);
+
             nlohmann::json response = {
                 { "searchId", sessionId },
                 { "state", session.state == SearchState::Running ? "Running" : "Done" },
                 { "chunksDone", session.chunks_done },
                 { "chunksTotal", session.chunks_total },
                 { "scanErrors", session.scan_errors },
-                { "stats", StatsToJson(session.stats) }
+                { "stats", StatsToJson(session.stats) },
+                { "metrics", MetricsToJson(metrics) }
             };
 
             res.set_content(response.dump(), "application/json");
