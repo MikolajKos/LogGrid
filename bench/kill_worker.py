@@ -298,6 +298,9 @@ def run_scenario(dataset, kill_at, reference, timeout_s, build, workers, kill_co
         status = wait_for_done(search_id, f"{MASTER}/api/status", remaining)
         result["time_s"] = time.monotonic() - start
         result["chunks"] = f"{status['chunksDone']}/{status['chunksTotal']}"
+        # Session time measured by the master, without HTTP and polling; None if the
+        # master does not report metrics
+        result["engine_ms"] = (status.get("metrics") or {}).get("durationMs")
 
         stats = status["stats"]
         result["count"] = stats["count"]
@@ -356,16 +359,17 @@ def verdict(r):
 
 def markdown_table(results):
     lines = [
-        "| Workery | Zabite | Moment zabicia | Chunki przy zabiciu | Wykryte awarie | Wartości (ref) | Wartości | Czas sesji [s] | Wynik |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Workery | Zabite | Moment zabicia | Chunki przy zabiciu | Wykryte awarie | Wartości (ref) | Wartości | Czas sesji [s] | Czas silnika [s] | Wynik |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
         kill = "brak" if r["kill_at"] is None else f"po {r['kill_at']:.0%} chunków"
         time_s = f"{r['time_s']:.2f}" if "time_s" in r else "-"
+        engine_s = f"{r['engine_ms'] / 1000:.2f}" if r.get("engine_ms") is not None else "-"
         lines.append(
             f"| {r['workers']} | {r['kill_count']} | {kill} | {r['killed_at_chunk'] or '-'} "
             f"| {r.get('reclaimed', '-')} "
-            f"| {r['ref_count']} | {r.get('count', '-')} | {time_s} | {r['ok']} |"
+            f"| {r['ref_count']} | {r.get('count', '-')} | {time_s} | {engine_s} | {r['ok']} |"
         )
     return "\n".join(lines)
 
@@ -373,7 +377,7 @@ def markdown_table(results):
 CSV_FIELDS = [
     "timestamp", "commit", "dataset", "files", "size_mb", "workers", "worker_cpus",
     "worker_threads", "chunk_mb", "kill_count", "kill_at", "killed_at_chunk", "reclaimed",
-    "ref_count", "count", "errors", "failed_chunks", "chunks", "time_s", "ok", "error",
+    "ref_count", "count", "errors", "failed_chunks", "chunks", "time_s", "engine_ms", "ok", "error",
 ]
 
 
