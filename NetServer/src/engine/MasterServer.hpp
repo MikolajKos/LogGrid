@@ -49,8 +49,10 @@ public:
      * @brief Constructs the MasterServer and binds the internal ASIO TCP server to a port.
      * @param config TCP port, chunk size and input and output directories; the Master
      *               reads no environment variables itself (see LoadMasterConfigFromEnv()).
+     * @param observers Session observers notified when a session starts and finishes,
+     *                  e.g. SessionMetricsObserver; the Master shares their ownership.
      * @throws std::invalid_argument if config.chunkSize is 0, which would split a file
-     *         into chunks forever.
+     *         into chunks forever, or if an observer is null or appears twice.
      */
     explicit MasterServer(const MasterConfig& config, std::vector<std::shared_ptr<ISessionObserver>> observers = {});
     
