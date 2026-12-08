@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -44,8 +45,8 @@ public:
      *
      * The action runs on a copy of the list taken under the lock, so an observer may
      * call Attach() or Detach() without a deadlock; such a change takes effect from
-     * the next Notify(). An exception from an observer propagates to the caller and
-     * the remaining observers are not notified.
+     * the next Notify(). An exception from an observer is logged and does not stop
+     * the remaining observers.
      *
      * @param action Event to deliver, e.g. a lambda calling OnSessionStarted().
      */

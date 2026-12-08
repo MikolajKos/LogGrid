@@ -35,6 +35,14 @@ void SessionObserverList::Notify(const std::function<void(ISessionObserver&)>& a
     }
 
     for (const auto& obs : snapshot) {
-        action(*obs);
+        try {
+            action(*obs);
+        }
+        catch (const std::exception& e) {
+            std::cerr << "[MASTER] session observer failed: " << e.what() << "\n";
+        }
+        catch (...) {
+            std::cerr << "[MASTER] session observer failed with an unknown exception\n";
+        }
     }
 }
