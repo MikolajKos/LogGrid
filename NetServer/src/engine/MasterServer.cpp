@@ -17,6 +17,7 @@ MasterServer::MasterServer(const MasterConfig& config, std::vector<std::shared_p
 }
 
 uint64_t MasterServer::StartSearch(const std::string& filepath, const SearchConfig& config) {
+    const auto startedAt = SessionClock::now();
     std::error_code ec;
 
     // Real location of the input root, with every symlink resolved
@@ -59,6 +60,10 @@ uint64_t MasterServer::StartSearch(const std::string& filepath, const SearchConf
     if (newTasks.empty() && session.scan_errors > 0)
         throw std::runtime_error("[MASTER] Could not scan path: " + filepath);
     
+    m_sessionObservers.Notify([startedAt, searchId](ISessionObserver& obs) {
+        obs.OnSessionStarted(searchId, startedAt);
+    });
+
     AddPendingTasks(std::move(session), newTasks);
 
     // Wake up idle workers to process tasks
@@ -395,6 +400,11 @@ void MasterServer::OnMessage(std::shared_ptr<olc::net::connection<LogSystem::Log
 
 
                 if (searchComplete) {
+                    const auto finishedAt = SessionClock::now();
+                    m_sessionObservers.Notify([authoritativeSearchId, finishedAt](ISessionObserver& obs) {
+                        obs.OnSessionFinished(authoritativeSearchId, finishedAt);
+                    });
+
                     std::cout << "[MASTER] Search ID: " << authoritativeSearchId << " complete.\n";
                 }
 
