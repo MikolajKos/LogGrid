@@ -43,7 +43,7 @@ Worker   Worker        ← each Worker runs a local ThreadPool
 3. Each Worker runs a local `ThreadPool`, parses the lines of its assigned chunk and computes `count`, `sum`, `min` and `max` of the `value` column
 4. The chunk statistics go back to Master over TCP as one fixed-size `ChunkResult`
 5. Master merges them into the session statistics (`TelemetryStats::Merge`)
-6. Client polls `GET /api/status/{id}` for progress (`chunksDone` vs `chunksTotal`) and the merged statistics
+6. Client polls `GET /api/status/{id}` for progress (`chunksDone` vs `chunksTotal`) and the merged statistics, and after the end for the session duration (`metrics.durationMs`)
 
 ---
 
@@ -289,6 +289,20 @@ On Ubuntu, `perf` needs `sudo sysctl kernel.perf_event_paranoid=1` to record as 
 | `overflow` | `true` when the sum did not fit in `int64_t`; `sumScaled` and `mean` are then left out |
 
 `minScaled`, `maxScaled` and `mean` are present only when `count > 0`; `sumScaled` and `mean` are left out when `overflow` is `true`. `mean` is a floating-point number for reading only, computed from `sumScaled`, `count` and `scale`.
+
+The response also has a `metrics` object with the session timing recorded by the Master (`SessionMetricsObserver`). Example from one `ch60x8.csv` session (4965 MB) in `bench/results/2026-12-08_engine-time`:
+
+```json
+"metrics": {
+  "durationMs": 1423
+}
+```
+
+| `metrics` field | Description |
+|-------|-------------|
+| `durationMs` | Time in milliseconds from the moment `POST /api/search` reached the Master to the moment the Master counted the last chunk; `null` while the session runs. It includes waiting in the task queue: sessions share one first-in, first-out queue, so a session started while others still run waits for their chunks. It does not include HTTP or client polling |
+
+A session without chunks (an empty directory or only empty files) is `Done` at once, but its `durationMs` stays `null` (see `KNOWN_ISSUES.md`). `metrics` is `null` when the Master has no record of the session start, which does not happen with the default `main.cpp`, where the metrics observer is always attached.
 
 `sumScaled`, `minScaled` and `maxScaled` are 64-bit integers, and `sumScaled` is usually above 2^53, so read it with a JSON parser that keeps 64-bit integer precision: Python's `json` does, JavaScript's `JSON.parse` and parsers that store every number as a double do not, and round the last digits.
 

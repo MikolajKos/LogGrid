@@ -1,6 +1,6 @@
 # LogGrid: założenia i plan na styczeń 2027
 
-Stan na 10 listopada 2026, zaktualizowany 27 listopada 2026 po przejściu z wyszukiwania regexem na statystyki telemetryczne. Dokument łączy propozycje dr. Filipa Krużela z obecną architekturą. W sprawie pomiarów i modelu danych ma pierwszeństwo przed wcześniejszym `MVP_JANUARY_2027.md`.
+Stan na 10 listopada 2026, zaktualizowany 27 listopada 2026 po przejściu z wyszukiwania regexem na statystyki telemetryczne i 8 grudnia 2026 po metrykach sesji. Dokument łączy propozycje dr. Filipa Krużela z obecną architekturą. W sprawie pomiarów i modelu danych ma pierwszeństwo przed wcześniejszym `MVP_JANUARY_2027.md`.
 
 ## Cel
 
@@ -58,7 +58,7 @@ odbiorca ← wyniki ← master ←───────────────�
 | Rozmiar chunka | Zmienna `LOGGRID_CHUNK_MB`, 1–4096 MiB, domyślnie 5 MiB; `bench/kill_worker.py` ustawia ją opcją `--chunk-mb` i zapisuje w kolumnie `chunk_mb` |
 | Liczba wątków workera | Z `LOGGRID_WORKER_THREADS`, bez niej wątki maszyny − 1. Skrypt pomiarowy dopasowuje ją do limitu CPU |
 | Host mastera | Zmienne `LOGGRID_MASTER_HOST` i `LOGGRID_MASTER_PORT`, domyślnie `master-node:60000` |
-| Metryki | Brak eksportu |
+| Metryki | Czas sesji mierzony przez Mastera (`metrics.durationMs` w `GET /api/status/{id}`, kolumna `engine_ms` w CSV), gałąź `feat/master-metrics`. Czas wykrycia awarii i wznowienia do zrobienia |
 | Przepustowość | Pomiar 24 listopada na laptopie (WSL2), `ch60.csv` (637 MB, 122 chunki): 2 workery × 2 CPU × 2 wątki ok. 3,0 s, czyli ok. 52 MB/s na CPU; bez limitu CPU ok. 0,4 s. Pomiar przez API, po 3 przebiegi. `tellg()` po każdej linii w `FileProcessor` (`KNOWN_ISSUES.md`) do usunięcia przed porównaniem z Flinkiem |
 | Generator danych | Konwerter ESA-ADB → CSV gotowy (`tools/generator/gen.py`) |
 | Generator o stałym tempie i obserwator | Do zbudowania |
@@ -109,10 +109,10 @@ Heartbeat i limity czasu są potrzebne do wykrywania awarii maszyny lub sieci, b
 
 ### 3. Weryfikacja poprawności
 
-- [ ] Program referencyjny liczący te same statystyki na tych samych danych.
+- [x] Program referencyjny liczący te same statystyki na tych samych danych: `tools/reference/ref.py`. `bench/kill_worker.py` porównuje z nim każdy przebieg.
 - [x] Dane testowe z unikalnym ID w każdym rekordzie: kolumna `id` z `tools/generator/gen.py`, ciągła przez wszystkie kopie kanału.
-- [ ] Porównanie niezależne od kolejności wyników. Suma na liczbach całkowitych daje wynik niezależny od kolejności chunków; brakuje programu referencyjnego.
-- [ ] Testy bez awarii, z awarią i na granicach zakresów.
+- [x] Porównanie niezależne od kolejności wyników. Suma na liczbach całkowitych daje wynik niezależny od kolejności chunków, a `bench/kill_worker.py` porównuje `count`, `sumScaled`, `minScaled` i `maxScaled` z programem referencyjnym przez `==`.
+- [x] Testy bez awarii, z awarią i na granicach zakresów: serie bez awarii w `bench/results/`, 40 przebiegów z `kill -9` workera na statystykach telemetrycznych, wszystkie zgodne z referencją (`2026-12-01_nodelay/kill_x8_linux.csv`), oraz testy podziału na chunki w dowolnym miejscu (`EveryLineCountedOnceForAnySplit` w `tests/test_file_processor.cpp`).
 - [x] Worker zgłasza nieudany chunk zamiast pustego wyniku liczonego jako sukces: pole `failedChunks` w statystykach (gałąź `fix/report-failed-chunks`).
 - [ ] Master nie liczy nieudanej agregacji lub zapisu jako ukończonego chunka.
 
@@ -125,7 +125,7 @@ Heartbeat i limity czasu są potrzebne do wykrywania awarii maszyny lub sieci, b
 - [x] Rozmiar chunka, host i port ustawiane bez przebudowy obrazu: zmienne `LOGGRID_CHUNK_MB`, `LOGGRID_MASTER_HOST`, `LOGGRID_MASTER_PORT` i `LOGGRID_HTTP_PORT` (gałąź `feat/env-config`, tabela w README). `bench/kill_worker.py` ustawia rozmiar chunka opcją `--chunk-mb` i zapisuje go w CSV.
 - [x] Liczba wątków workera ustawiana z zewnątrz, zgodnie z limitem CPU kontenera.
 - [ ] Wspólny format metryk ustalony z Jankiem.
-- [ ] Zapis czasu zadania, przepustowości oraz czasu wykrycia awarii i wznowienia pracy.
+- [ ] Zapis czasu zadania, przepustowości oraz czasu wykrycia awarii i wznowienia pracy. Czas zadania gotowy: Master mierzy go przez `SessionMetricsObserver`, API zwraca `metrics.durationMs`, a `bench/kill_worker.py` zapisuje go w kolumnie `engine_ms` (gałąź `feat/master-metrics`). Brakuje przepustowości i czasów wykrycia awarii oraz wznowienia (etap 2 zgłoszenia #65).
 
 **Gotowe, gdy:** jedna seria pomiarowa uruchamia się skryptem i zapisuje dane do analizy.
 
