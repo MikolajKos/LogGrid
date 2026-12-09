@@ -1,26 +1,30 @@
 services:
   jobmanager:
-    image: flink:latest
+    image: flink:2.3.1-java17
     ports:
       - "8081:8081"
     command: jobmanager
     volumes:
-      - ${FLINK_DATA_DIR:-./data}:/data
+      - ${FLINK_DATA_DIR:-./data}:/data:ro
     environment:
       - |
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
+        parallelism.default: 4
 
   taskmanager:
     image: flink:2.3.1-java17
     depends_on:
       - jobmanager
     command: taskmanager
+    volumes:
+      - ${FLINK_DATA_DIR:-./data}:/data:ro
     environment:
       - |
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 2
+        parallelism.default: 4
     deploy:
       replicas: 2
       resources:
@@ -29,7 +33,7 @@ services:
           memory: 2g
 
   sql-client:
-    image: flink:latest
+    image: flink:2.3.1-java17
     depends_on:
       - jobmanager
     command: bin/sql-client.sh
@@ -38,3 +42,4 @@ services:
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
         rest.address: jobmanager
+        parallelism.default: 4
