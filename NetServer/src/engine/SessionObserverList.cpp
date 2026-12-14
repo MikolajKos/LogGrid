@@ -1,5 +1,7 @@
 #include "engine/SessionObserverList.hpp"
 
+#include <iostream>
+
 SessionObserverList::SessionObserverList(std::vector<std::shared_ptr<ISessionObserver>> initObs) {
     for (auto& obs : initObs) {
         Attach(std::move(obs));
@@ -39,10 +41,10 @@ void SessionObserverList::Notify(const std::function<void(ISessionObserver&)>& a
             action(*obs);
         }
         catch (const std::exception& e) {
-            std::cerr << "[MASTER] session observer failed: " << e.what() << "\n";
+            std::cerr << "[MASTER] Session observer failed: " << e.what() << "\n";
         }
         catch (...) {
-            std::cerr << "[MASTER] session observer failed with an unknown exception\n";
+            std::cerr << "[MASTER] Session observer failed with an unknown exception\n";
         }
     }
 }
