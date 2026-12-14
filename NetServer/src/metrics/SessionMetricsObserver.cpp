@@ -2,12 +2,12 @@
 
 #include <string>
 
-void SessionMetricsObserver::OnSessionStarted(const uint64_t sessionId, const SessionClock::time_point at) {
+void SessionMetricsObserver::OnSessionStarted(const uint64_t sessionId, const SessionClock::time_point at, const uint64_t inputBytes) {
     std::lock_guard<std::mutex> lock(m_mutex);
     
     // Inserts a new record only if the session is not in the map yet;
     // inserted is false when the session already exists
-    const auto [it, inserted] = m_metrics.try_emplace(sessionId, SessionMetrics{at, std::nullopt});
+    const auto [it, inserted] = m_metrics.try_emplace(sessionId, SessionMetrics{at, std::nullopt, inputBytes});
     if (!inserted)
         throw std::invalid_argument("Session already exists: " + std::to_string(sessionId));
 }

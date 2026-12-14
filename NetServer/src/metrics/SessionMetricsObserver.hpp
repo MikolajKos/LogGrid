@@ -22,9 +22,10 @@ public:
      * @brief Records the start of a session.
      * @param sessionId ID of the new session.
      * @param at Moment the search request reached the Master.
+     * @param inputBytes Total size of all chunks of the session, in bytes.
      * @throws std::invalid_argument if a start was already recorded for this session.
      */
-    void OnSessionStarted(const uint64_t sessionId, const SessionClock::time_point at) override;
+    void OnSessionStarted(const uint64_t sessionId, const SessionClock::time_point at, const uint64_t inputBytes) override;
 
     /**
      * @brief Records the finish of a session.

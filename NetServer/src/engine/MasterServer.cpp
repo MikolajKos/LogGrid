@@ -1,7 +1,8 @@
-#include <iostream>
-#include <stdexcept>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
 #include <vector>
 
 #include "engine/MasterServer.hpp"
@@ -59,9 +60,15 @@ uint64_t MasterServer::StartSearch(const std::string& filepath, const SearchConf
     // Nothing could be searched and something failed
     if (newTasks.empty() && session.scan_errors > 0)
         throw std::runtime_error("[MASTER] Could not scan path: " + filepath);
-    
-    m_sessionObservers.Notify([startedAt, searchId](ISessionObserver& obs) {
-        obs.OnSessionStarted(searchId, startedAt);
+
+    const uint64_t inputBytes = std::accumulate(newTasks.begin(), newTasks.end(), uint64_t{0},
+        [](uint64_t sum, const LogSystem::TaskPayload& currTask) {
+            return sum + (currTask.end_offset - currTask.start_offset);
+        }
+    );
+        
+    m_sessionObservers.Notify([startedAt, searchId, inputBytes](ISessionObserver& obs) {
+        obs.OnSessionStarted(searchId, startedAt, inputBytes);
     });
 
     AddPendingTasks(std::move(session), newTasks);

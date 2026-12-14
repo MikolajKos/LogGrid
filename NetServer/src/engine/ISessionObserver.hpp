@@ -24,8 +24,9 @@ public:
      * @brief Called once a session has passed validation and its tasks are about to be queued.
      * @param sessionId ID of the new session.
      * @param at Moment the search request reached the Master.
+     * @param inputBytes Total size of all chunks of the session, in bytes.
      */
-    virtual void OnSessionStarted(uint64_t sessionId, SessionClock::time_point at) {}
+    virtual void OnSessionStarted(uint64_t sessionId, SessionClock::time_point at, uint64_t inputBytes) {}
 
     /**
      * @brief Called once the last chunk of the session has been aggregated.

@@ -7,7 +7,6 @@
 #include <string>
 
 using Status = httplib::StatusCode;
-using namespace std::chrono_literals;
 
 void SearchController::HandlePostSearch(const httplib::Request& req, httplib::Response& res) {
     SearchConfig config;
@@ -79,13 +78,24 @@ namespace {
         return json;
     }
 
+    /**
+     * @brief Converts the metrics of one session to the "metrics" object of the status response.
+     *
+     * durationMs is an integer in milliseconds; throughputMiBps is a double in MiB/s
+     * (1 MiB = 1024 * 1024 bytes). Both are null while the session runs.
+     *
+     * @param metrics Metrics from the provider, or std::nullopt if none were recorded.
+     * @return The metrics object, or null if no metrics were recorded for the session.
+     */
     nlohmann::json MetricsToJson(const std::optional<SessionMetrics>& metrics) {
         if (!metrics) return nullptr;
 
         const auto durationMs = metrics->Duration();
+        const auto throughputMiBps = metrics->Throughput();
 
         nlohmann::json json = {
-            { "durationMs", durationMs ? nlohmann::json(durationMs->count()) : nlohmann::json(nullptr) }
+            { "durationMs", durationMs ? nlohmann::json(durationMs->count()) : nlohmann::json(nullptr) },
+            { "throughputMiBps", throughputMiBps ? nlohmann::json(*throughputMiBps) : nlohmann::json(nullptr) }
         };
 
         return json;
