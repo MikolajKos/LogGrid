@@ -9,10 +9,12 @@
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+#include "engine/ISearchService.hpp"
+#include "engine/SessionObserverList.hpp"
 #include "MasterConfig.hpp"
 #include "net/olc_net.hpp"
-#include "engine/ISearchService.hpp"
 #include "protocol/LogSearchCommon.hpp"
 
 /**
@@ -47,10 +49,12 @@ public:
      * @brief Constructs the MasterServer and binds the internal ASIO TCP server to a port.
      * @param config TCP port, chunk size and input and output directories; the Master
      *               reads no environment variables itself (see LoadMasterConfigFromEnv()).
+     * @param observers Session observers notified when a session starts and finishes,
+     *                  e.g. SessionMetricsObserver; the Master shares their ownership.
      * @throws std::invalid_argument if config.chunkSize is 0, which would split a file
-     *         into chunks forever.
+     *         into chunks forever, or if an observer is null or appears twice.
      */
-    explicit MasterServer(const MasterConfig& config);
+    explicit MasterServer(const MasterConfig& config, std::vector<std::shared_ptr<ISessionObserver>> observers = {});
     
     /**
      * @brief Virtual destructor to ensure polymorphic cleanup via ISearchService pointers.
@@ -310,6 +314,7 @@ private:
 
     std::string m_base_dir; /**< Root output storage sandbox directory for LogGrid session files (e.g. /data/loggrid). */
     std::string m_input_dir; /**< Root input directory where logs are stored */
+    SessionObserverList m_sessionObservers;
 };
 
 #endif // MASTER_SERVER_HPP

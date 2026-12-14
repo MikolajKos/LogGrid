@@ -8,6 +8,7 @@ Each experiment has its own directory. A row in a CSV file is one run of `bench/
 | [`2026-11-17_worker-threads`](2026-11-17_worker-threads/) | Effect of the CPU limit and the Worker thread count (`LOGGRID_WORKER_THREADS`) | regex search, 1.5 GB of logs | with a 2-CPU limit the failure shows in the time (about 12.4 s → 17.7 s); 1 thread on 2 CPUs about 1.8× slower than 2 threads |
 | [`2026-12-01_nodelay`](2026-12-01_nodelay/) | Effect of `TCP_NODELAY` and of the `tellg()` change on Linux | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | with `TCP_NODELAY` and without `tellg()`: 2.35 s; without `TCP_NODELAY` the time is bimodal (4.1–4.3 s or 25.6–26.8 s); old `tellg()` read with `TCP_NODELAY`: 7.99 s |
 | [`2026-12-02_block-reader`](2026-12-02_block-reader/) | Reading a chunk in 64 KiB blocks instead of `std::getline` per line | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | session without a failure 2.37 s → 1.46 s (about 1.6×); single thread in a Release build 6.68 s → 4.6 s per pass (about 1.45×); buffer size 16 KiB–1 MiB makes no measurable difference |
+| [`2026-12-08_engine-time`](2026-12-08_engine-time/) | Session time measured by the Master (`engine_ms`) next to the client time (`time_s`) | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | client 1.429 s ± 0.021 s, Master 1.403 s ± 0.019 s; the client adds 27 ms on average (7–48 ms), the 50 ms polling step |
 
 ## 2026-11-10_kill-regex
 
@@ -79,3 +80,19 @@ The single-thread gain depends on the build. In RelWithDebInfo (`-O2`, used for 
 Buffer sizes from 16 KiB to 1 MiB differ by less than the difference between two rounds of the same size, so the 64 KiB default stays. Reading is a small part of the time: on the same machine `cat` of the cached file takes 0.40 s and `wc -l` 0.52 s, against about 4.6 s for a whole pass.
 
 `strace -c` shows that the old version reads through the `std::ifstream` buffer about 8 KiB per `read` call (5,206,372,296 B / 636,541 calls), and the block reader 64 KiB per call: about 7.8× fewer `read` calls. The block reader adds one `lseek` per block, because it calls `seekg` before every read, so the total count of these system calls falls about 3.9× (see `KNOWN_ISSUES.md`).
+
+## 2026-12-08_engine-time
+
+Linux desktop, `ch60x8.csv` (4965 MB, 117,115,280 records), 2 Workers × 2 CPUs × 2 threads, 5 MiB chunks (994), 11 runs with the first one left out, commit `8edc368`. Same configuration as `2026-12-02_block-reader`. All 11 runs PASS: the statistics equal the reference.
+
+`bench/kill_worker.py` now also writes `engine_ms`: `metrics.durationMs` from the status response, the time from the moment `POST /api/search` reached the Master to the moment the Master counted the last chunk.
+
+| File | Measure | Mean ± standard deviation | Range |
+|---|---|---|---|
+| `no_kill_x8_linux.csv` | `time_s` (client, POST to `Done` seen in polling) | 1.429 s ± 0.021 s | 1.419–1.470 s |
+| | `engine_ms` (Master) | 1.403 s ± 0.019 s | 1.372–1.429 s |
+| | `time_s − engine_ms` | 27 ms ± 17 ms | 7–48 ms |
+
+- The client time is within noise of `2026-12-02_block-reader` (1.46 s ± 0.02 s), so recording the session events does not slow the session down measurably.
+- `time_s` falls on two values about 50 ms apart (1.419–1.420 s and 1.469–1.472 s), the polling step; `engine_ms` has no such steps. The difference stays below one polling step, so earlier results in `time_s` are about 2% too high and still valid for relative comparisons.
+- The first run (1.472 s, 1423 ms) was as fast as the others, so the file was already in the page cache from earlier runs that day. 4965 MB in 1.4 s is about 3.5 GB/s, above the SATA interface limit of about 0.6 GB/s, so all these numbers are for a file in the page cache, not for reading from disk. Disk reading was not measured.

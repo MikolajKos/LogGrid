@@ -1,21 +1,24 @@
-#include <iostream>
-#include <stdexcept>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
 #include <vector>
 
 #include "engine/MasterServer.hpp"
 
-MasterServer::MasterServer(const MasterConfig& config)
+MasterServer::MasterServer(const MasterConfig& config, std::vector<std::shared_ptr<ISessionObserver>> observers)
     : olc::net::server_interface<LogSystem::LogSearchMsg>(config.tcpPort),
       m_chunkSize(config.chunkSize),
       m_base_dir(config.outputDir),
-      m_input_dir(config.inputDir) {
+      m_input_dir(config.inputDir),
+      m_sessionObservers(std::move(observers)) {
     if (m_chunkSize == 0)
         throw std::invalid_argument("MasterServer: chunk size must be greater than 0");
 }
 
 uint64_t MasterServer::StartSearch(const std::string& filepath, const SearchConfig& config) {
+    const auto startedAt = SessionClock::now();
     std::error_code ec;
 
     // Real location of the input root, with every symlink resolved
@@ -57,7 +60,17 @@ uint64_t MasterServer::StartSearch(const std::string& filepath, const SearchConf
     // Nothing could be searched and something failed
     if (newTasks.empty() && session.scan_errors > 0)
         throw std::runtime_error("[MASTER] Could not scan path: " + filepath);
-    
+
+    const uint64_t inputBytes = std::accumulate(newTasks.begin(), newTasks.end(), uint64_t{0},
+        [](uint64_t sum, const LogSystem::TaskPayload& currTask) {
+            return sum + (currTask.end_offset - currTask.start_offset);
+        }
+    );
+        
+    m_sessionObservers.Notify([startedAt, searchId, inputBytes](ISessionObserver& obs) {
+        obs.OnSessionStarted(searchId, startedAt, inputBytes);
+    });
+
     AddPendingTasks(std::move(session), newTasks);
 
     // Wake up idle workers to process tasks
@@ -394,6 +407,11 @@ void MasterServer::OnMessage(std::shared_ptr<olc::net::connection<LogSystem::Log
 
 
                 if (searchComplete) {
+                    const auto finishedAt = SessionClock::now();
+                    m_sessionObservers.Notify([authoritativeSearchId, finishedAt](ISessionObserver& obs) {
+                        obs.OnSessionFinished(authoritativeSearchId, finishedAt);
+                    });
+
                     std::cout << "[MASTER] Search ID: " << authoritativeSearchId << " complete.\n";
                 }
 

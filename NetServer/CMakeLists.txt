@@ -3,6 +3,8 @@ find_package(Threads REQUIRED)
 # Everything of the Master except main(), so the tests link the same code as the program
 add_library(LogGridMaster STATIC
     src/engine/MasterServer.cpp
+    src/engine/SessionObserverList.cpp
+    src/metrics/SessionMetricsObserver.cpp
     src/api/HttpApi.cpp
     src/api/SearchController.cpp
 )
