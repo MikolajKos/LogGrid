@@ -19,6 +19,7 @@ using namespace std::chrono_literals;
 namespace {
     // Fixed time points, so durations in the tests do not depend on the real clock
     const SessionClock::time_point kT0{};
+    constexpr uint64_t kInputBytes{10 * 1024 * 1024};  // 10 MiB
 
     /**
      * @brief Observer that appends "<name>:<event>:<id>" to a shared log and can run
@@ -29,7 +30,7 @@ namespace {
         RecordingObserver(std::string name, std::vector<std::string>& log)
             : m_name(std::move(name)), m_log(log) {}
 
-        void OnSessionStarted(uint64_t sessionId, SessionClock::time_point) override {
+        void OnSessionStarted(uint64_t sessionId, SessionClock::time_point, uint64_t) override {
             m_log.push_back(m_name + ":start:" + std::to_string(sessionId));
             if (onStart) onStart();
         }
@@ -47,20 +48,20 @@ namespace {
 
     class StdThrowingObserver : public ISessionObserver {
     public:
-        void OnSessionStarted(uint64_t, SessionClock::time_point) override {
+        void OnSessionStarted(uint64_t, SessionClock::time_point, uint64_t) override {
             throw std::runtime_error("observer failure");
         }
     };
 
     class NonStdThrowingObserver : public ISessionObserver {
     public:
-        void OnSessionStarted(uint64_t, SessionClock::time_point) override {
+        void OnSessionStarted(uint64_t, SessionClock::time_point, uint64_t) override {
             throw 42;
         }
     };
 
     void NotifyStart(const SessionObserverList& list, uint64_t id) {
-        list.Notify([id](ISessionObserver& obs) { obs.OnSessionStarted(id, kT0); });
+        list.Notify([id](ISessionObserver& obs) { obs.OnSessionStarted(id, kT0, 0); });
     }
 }
 
@@ -187,6 +188,35 @@ TEST(SessionMetricsTest, DurationIsTruncatedToMilliseconds) {
     EXPECT_EQ(*metrics.Duration(), 1ms);
 }
 
+TEST(SessionMetricsTest, RunningSessionHasNoThroughput) {
+    const SessionMetrics metrics{kT0, std::nullopt, kInputBytes};
+    EXPECT_FALSE(metrics.Throughput());
+}
+
+TEST(SessionMetricsTest, ThroughputIsMiBPerSecond) {
+    const SessionMetrics metrics{kT0, kT0 + 2s, kInputBytes};
+    ASSERT_TRUE(metrics.Throughput());
+    EXPECT_DOUBLE_EQ(*metrics.Throughput(), 5.0);  // 10 MiB in 2 s
+}
+
+TEST(SessionMetricsTest, ThroughputUsesTimeBelowOneMillisecond) {
+    // Duration() truncates 1.5 ms to 1 ms; the throughput must use the full 1.5 ms
+    const SessionMetrics metrics{kT0, kT0 + 1500us, 3 * 1024 * 1024};
+    ASSERT_TRUE(metrics.Throughput());
+    EXPECT_DOUBLE_EQ(*metrics.Throughput(), 2000.0);  // 3 MiB in 1.5 ms
+}
+
+TEST(SessionMetricsTest, ZeroDurationHasNoThroughput) {
+    const SessionMetrics metrics{kT0, kT0, kInputBytes};
+    EXPECT_FALSE(metrics.Throughput());
+}
+
+TEST(SessionMetricsTest, EmptyInputHasZeroThroughput) {
+    const SessionMetrics metrics{kT0, kT0 + 1s, 0};
+    ASSERT_TRUE(metrics.Throughput());
+    EXPECT_DOUBLE_EQ(*metrics.Throughput(), 0.0);
+}
+
 // ---------------------------------------------------------------------------
 // SessionMetricsObserver
 // ---------------------------------------------------------------------------
@@ -198,18 +228,19 @@ TEST(SessionMetricsObserverTest, UnknownSessionHasNoMetrics) {
 
 TEST(SessionMetricsObserverTest, StartedSessionHasStartAndNoDuration) {
     SessionMetricsObserver observer;
-    observer.OnSessionStarted(1, kT0 + 10ms);
+    observer.OnSessionStarted(1, kT0 + 10ms, kInputBytes);
 
     const auto metrics = observer.GetMetrics(1);
     ASSERT_TRUE(metrics);
     EXPECT_EQ(metrics->startedAt, kT0 + 10ms);
+    EXPECT_EQ(metrics->inputBytes, kInputBytes);
     EXPECT_FALSE(metrics->finishedAt);
     EXPECT_FALSE(metrics->Duration());
 }
 
 TEST(SessionMetricsObserverTest, FinishedSessionHasDuration) {
     SessionMetricsObserver observer;
-    observer.OnSessionStarted(1, kT0 + 10ms);
+    observer.OnSessionStarted(1, kT0 + 10ms, kInputBytes);
     observer.OnSessionFinished(1, kT0 + 1410ms);
 
     const auto metrics = observer.GetMetrics(1);
@@ -220,10 +251,11 @@ TEST(SessionMetricsObserverTest, FinishedSessionHasDuration) {
 
 TEST(SessionMetricsObserverTest, SecondStartThrowsAndKeepsTheFirst) {
     SessionMetricsObserver observer;
-    observer.OnSessionStarted(1, kT0 + 10ms);
+    observer.OnSessionStarted(1, kT0 + 10ms, kInputBytes);
 
-    EXPECT_THROW(observer.OnSessionStarted(1, kT0 + 20ms), std::invalid_argument);
+    EXPECT_THROW(observer.OnSessionStarted(1, kT0 + 20ms, 2 * kInputBytes), std::invalid_argument);
     EXPECT_EQ(observer.GetMetrics(1)->startedAt, kT0 + 10ms);
+    EXPECT_EQ(observer.GetMetrics(1)->inputBytes, kInputBytes);
 }
 
 TEST(SessionMetricsObserverTest, FinishWithoutStartThrows) {
@@ -234,8 +266,8 @@ TEST(SessionMetricsObserverTest, FinishWithoutStartThrows) {
 
 TEST(SessionMetricsObserverTest, SessionsAreKeptApart) {
     SessionMetricsObserver observer;
-    observer.OnSessionStarted(1, kT0);
-    observer.OnSessionStarted(2, kT0 + 5ms);
+    observer.OnSessionStarted(1, kT0, kInputBytes);
+    observer.OnSessionStarted(2, kT0 + 5ms, kInputBytes);
     observer.OnSessionFinished(2, kT0 + 25ms);
 
     EXPECT_FALSE(observer.GetMetrics(1)->Duration());
@@ -244,7 +276,7 @@ TEST(SessionMetricsObserverTest, SessionsAreKeptApart) {
 
 TEST(SessionMetricsObserverTest, ReturnedMetricsAreACopy) {
     SessionMetricsObserver observer;
-    observer.OnSessionStarted(1, kT0);
+    observer.OnSessionStarted(1, kT0, kInputBytes);
     const auto before = observer.GetMetrics(1);
 
     observer.OnSessionFinished(1, kT0 + 5ms);
@@ -265,7 +297,7 @@ TEST(SessionMetricsObserverTest, ConcurrentWritersAndReadersSeeConsistentData) {
         threads.emplace_back([&observer, t] {
             for (uint64_t i = 0; i < kSessionsPerThread; ++i) {
                 const uint64_t id = t * kSessionsPerThread + i;
-                observer.OnSessionStarted(id, kT0);
+                observer.OnSessionStarted(id, kT0, kInputBytes);
                 observer.OnSessionFinished(id, kT0 + std::chrono::milliseconds(id));
             }
         });
