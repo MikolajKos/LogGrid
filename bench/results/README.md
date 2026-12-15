@@ -9,6 +9,7 @@ Each experiment has its own directory. A row in a CSV file is one run of `bench/
 | [`2026-12-01_nodelay`](2026-12-01_nodelay/) | Effect of `TCP_NODELAY` and of the `tellg()` change on Linux | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | with `TCP_NODELAY` and without `tellg()`: 2.35 s; without `TCP_NODELAY` the time is bimodal (4.1–4.3 s or 25.6–26.8 s); old `tellg()` read with `TCP_NODELAY`: 7.99 s |
 | [`2026-12-02_block-reader`](2026-12-02_block-reader/) | Reading a chunk in 64 KiB blocks instead of `std::getline` per line | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | session without a failure 2.37 s → 1.46 s (about 1.6×); single thread in a Release build 6.68 s → 4.6 s per pass (about 1.45×); buffer size 16 KiB–1 MiB makes no measurable difference |
 | [`2026-12-08_engine-time`](2026-12-08_engine-time/) | Session time measured by the Master (`engine_ms`) next to the client time (`time_s`) | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | client 1.429 s ± 0.021 s, Master 1.403 s ± 0.019 s; the client adds 27 ms on average (7–48 ms), the 50 ms polling step |
+| [`2026-12-15_failure-metrics`](2026-12-15_failure-metrics/) | Cost of losing one of two Workers, and the detection, resume and recovery times reported by the Master | telemetry statistics, `ch60x8.csv` (4965 MiB), compared with the reference | session 1.411 s without a failure; a kill at 25/50/75% of that time adds 0.92/0.61/0.27 s; from detection to the last reclaimed task 6–12 ms |
 
 ## 2026-11-10_kill-regex
 
@@ -96,3 +97,26 @@ Linux desktop, `ch60x8.csv` (4965 MB, 117,115,280 records), 2 Workers × 2 CPUs 
 - The client time is within noise of `2026-12-02_block-reader` (1.46 s ± 0.02 s), so recording the session events does not slow the session down measurably.
 - `time_s` falls on two values about 50 ms apart (1.419–1.420 s and 1.469–1.472 s), the polling step; `engine_ms` has no such steps. The difference stays below one polling step, so earlier results in `time_s` are about 2% too high and still valid for relative comparisons.
 - The first run (1.472 s, 1423 ms) was as fast as the others, so the file was already in the page cache from earlier runs that day. 4965 MB in 1.4 s is about 3.5 GB/s, above the SATA interface limit of about 0.6 GB/s, so all these numbers are for a file in the page cache, not for reading from disk. Disk reading was not measured.
+
+## 2026-12-15_failure-metrics
+
+One of two Workers is killed with `docker kill` at 25, 50 and 75% of the mean failure-free `job_ms`. Commit `49ed6d4`, `ch60x8.csv` (4965 MiB, 994 chunks of 5 MiB), 2 Workers × 2 CPUs × 2 threads, Linux desktop, warm page cache. 43 runs, all PASS: 3 warm-up runs (left out below) and 10 runs per scenario. The columns are described in the main [`README.md`](../../README.md#benchmarks).
+
+| `kill_x8_linux.csv`, mean ± standard deviation | No failure | Kill at 25% | Kill at 50% | Kill at 75% |
+|---|---|---|---|---|
+| `job_ms` | 1411 ± 17 | 2329 ± 32 | 2016 ± 37 | 1683 ± 22 |
+| `overhead_ms` | – | 918 ± 32 | 605 ± 37 | 272 ± 22 |
+| `overhead_ms` as a share of the failure-free time | – | 65% | 43% | 19% |
+| `kill_cmd_ms` | – | 132 ± 34 | 134 ± 32 | 140 ± 36 |
+| `detect_ms` | – | 35 ± 17 | 40 ± 20 | 40 ± 18 |
+| `resume_ms − detect_ms` | – | 1.5 ± 1.2 | 1.5 ± 1.5 | 1.3 ± 1.3 |
+| `recover_ms − detect_ms` | – | 8.9 ± 2.0 | 9.1 ± 1.7 | 9.2 ± 1.1 |
+
+Failure-free throughput: 3520 ± 42 MiB/s.
+
+![Session time when a Worker is killed](2026-12-15_failure-metrics/kill_x8_linux.svg)
+
+- The overhead comes mostly from the lost computing power, not from the recovery. If the remaining Worker did the rest of the work at exactly half the speed, the overhead would be about 1058, 705 and 353 ms; the measured values are 80–140 ms lower. Part of the difference is that the Worker still computes until the container dies.
+- Every kill took back 2 tasks, one per thread of the lost Worker. The Master sent the first one again 0–4 ms after the detection, and the last one was completed 6–12 ms after it. Both are close to the 1 ms resolution of the timestamps.
+- `detect_ms` starts right before `docker kill`, so it contains the time Docker needs to kill the container and is an upper bound for the detection by LogGrid. It falls into two groups, 18–24 ms and 51–66 ms; the cause was not examined.
+- These results cover a killed process on one machine, where the kernel closes the TCP connection at once. A lost machine or network would be detected differently and was not tested.
