@@ -34,6 +34,10 @@ public class TelemetryJob {
         System.out.println(total.toJson());
     }
 
+    /**
+     * Parses the fourth CSV field as an integer scaled by 10^10.
+     * Returns {@code INVALID} for malformed rows, more than ten fractional digits or overflow.
+     */
     static long parseLine(String line) {
         int start = 0;
         for (int field = 0; field < 3; field++) {
@@ -70,6 +74,10 @@ public class TelemetryJob {
         return negative ? -value : value;
     }
 
+    /**
+     * Tracks the count, sum and extrema of valid values and counts rejected rows.
+     * Merging partial results combines these statistics across partitions.
+     */
     public static class Stats {
         public long count;
         public long errors;
@@ -104,6 +112,10 @@ public class TelemetryJob {
         }
     }
 
+    /**
+     * Flink calls {@code add} for each CSV row to update the partition's accumulator.
+     * Each partition returns a single {@link Stats} object.
+     */
     public static class TelemetryAggregate implements AggregateFunction<String, Stats, Stats> {
         @Override
         public Stats createAccumulator() { return new Stats(); }
