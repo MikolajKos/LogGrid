@@ -10,6 +10,7 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 
 public class TelemetryJob {
     private static final long SCALE = 10_000_000_000L;
+    //The parser limits the magnitude to Long.MAX_VALUE, so Long.MIN_VALUE always signals an error.
     private static final long INVALID = Long.MIN_VALUE;
 
     public static void main(String[] args) throws Exception {
@@ -24,6 +25,7 @@ public class TelemetryJob {
         var source = FileSource.forRecordStreamFormat(new TextLineInputFormat(), new Path(input)).build();
         var lines = env.fromSource(source, WatermarkStrategy.noWatermarks(), "Telemetry CSV");
 
+        //Aggregate locally so the client receives one summary per partition instead of every row.
         var partials = lines.fullWindowPartition().aggregate(new TelemetryAggregate());
         var total = new Stats();
         try (var results = partials.executeAndCollect("LogGrid telemetry statistics")) {
