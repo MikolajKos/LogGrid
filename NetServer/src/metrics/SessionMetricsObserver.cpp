@@ -22,6 +22,20 @@ void SessionMetricsObserver::OnSessionFinished(const uint64_t sessionId, const S
     it->second.finishedAt = at;
 }
 
+void SessionMetricsObserver::OnTasksReclaimed(const TasksReclaimedEvent& event) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it = m_metrics.find(event.sessionId);
+    if (it == m_metrics.end())
+        throw std::invalid_argument("Session ID was not found in observers metrics. Session ID: " + std::to_string(event.sessionId));
+
+    it->second.failures.push_back({
+            .failureId = event.failureId,
+            .detectedAt = event.at,
+            .reclaimedTasks = event.taskCount
+    });
+}
+
 std::optional<SessionMetrics> SessionMetricsObserver::GetMetrics(const uint64_t searchId) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto it = m_metrics.find(searchId);

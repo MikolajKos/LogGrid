@@ -1,0 +1,16 @@
+#ifndef FAILURE_METRICS_HPP
+#define FAILURE_METRICS_HPP
+
+#include <chrono>
+#include <cstdint>
+
+/**
+ * @brief One Worker failure as seen by one session, recorded by SessionMetricsObserver.
+ */
+struct FailureMetrics {
+    uint64_t failureId{};                                   /**< ID of the failure; sessions hit by the same failure share it. */
+    std::chrono::system_clock::time_point detectedAt{};     /**< Moment the Master started handling the disconnect. */
+    uint64_t reclaimedTasks{};                              /**< Number of tasks of this session returned to the queue. */
+};
+
+#endif // FAILURE_METRICS_HPP

@@ -2,8 +2,8 @@
 #define SESSION_METRICS_OBSERVER_HPP
 
 #include "engine/ISessionObserver.hpp"
-#include "metrics/SessionMetrics.hpp"
 #include "metrics/ISessionMetricsProvider.hpp"
+#include "metrics/SessionMetrics.hpp"
 
 #include <cstdint>
 #include <mutex>
@@ -34,6 +34,13 @@ public:
      * @throws std::invalid_argument if no start was recorded for this session.
      */
     void OnSessionFinished(const uint64_t sessionId, const SessionClock::time_point at) override;
+
+    /**
+     * @brief Adds a Worker failure to the metrics of the affected session.
+     * @param event Affected session, the failure and the number of reclaimed tasks.
+     * @throws std::invalid_argument if no start was recorded for this session.
+     */
+    void OnTasksReclaimed(const TasksReclaimedEvent& event) override;
 
     /**
      * @brief Returns a copy of the metrics of one session.
