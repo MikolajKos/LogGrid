@@ -92,8 +92,9 @@ namespace {
     /**
      * @brief Converts the Worker failures of one session to a JSON array.
      *
-     * detectedAtMs is in epoch milliseconds, so clients can compare it with their own clock,
-     * e.g. with the time of the kill in bench/kill_worker.py.
+     * All moments are in epoch milliseconds, so clients can compare them with their own clock,
+     * e.g. with the time of the kill in bench/kill_worker.py. resumedAtMs and recoveredAtMs are
+     * null until the first reclaimed task is sent again and the last one is completed.
      *
      * @param failures Failures from the session metrics.
      * @return One object per failure in the same order; an empty array without failures.
@@ -104,7 +105,9 @@ namespace {
         for (const auto& failure : failures) {
             json.push_back({
                 { "detectedAtMs",   ToEpochMs(failure.detectedAt) },
-                { "reclaimedTasks", failure.reclaimedTasks }
+                { "reclaimedTasks", failure.reclaimedTasks },
+                { "resumedAtMs",    failure.resumedAt ? nlohmann::json(ToEpochMs(*failure.resumedAt)) : nlohmann::json(nullptr) },
+                { "recoveredAtMs",  failure.recoveredAt ? nlohmann::json(ToEpochMs(*failure.recoveredAt)) : nlohmann::json(nullptr) }
             });
         }
 

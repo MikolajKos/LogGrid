@@ -1,4 +1,5 @@
 #include "engine/MasterServer.hpp"
+#include "metrics/SessionMetricsObserver.hpp"
 #include "FakeWorker.hpp"
 
 #include <chrono>
@@ -6,9 +7,11 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 class MasterIntegrationTest : public ::testing::Test {
 protected:    
@@ -27,7 +30,7 @@ protected:
         config.chunkSize = kChunkSize;
         config.inputDir = (m_path/"in").string();
         config.outputDir = (m_path/"out").string();
-        m_master = std::make_unique<MasterServer>(config);
+        m_master = std::make_unique<MasterServer>(config, std::vector<std::shared_ptr<ISessionObserver>>{m_metrics});
         ASSERT_TRUE(m_master->Start());
 
         m_thread = std::jthread([this](std::stop_token stop) {
@@ -66,6 +69,25 @@ protected:
         return false;
     }
 
+    /** @brief Waits until the metrics of a session meet a condition; false after the timeout. */
+    bool WaitForMetrics(uint64_t searchId, const std::function<bool(const SessionMetrics&)>& condition) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto metrics = m_metrics->GetMetrics(searchId);
+            if (metrics && condition(*metrics)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        return false;
+    }
+
+    /** @brief Returns the failures recorded for a session. */
+    std::vector<FailureMetrics> Failures(uint64_t searchId) const {
+        const auto metrics = m_metrics->GetMetrics(searchId);
+        return metrics ? metrics->failures : std::vector<FailureMetrics>{};
+    }
+
     /**
      * @brief Creates an input file of at least the given size, made of telemetry lines.
      * Used to make the Master split a file into several chunks; the Master only reads the file size,
@@ -88,6 +110,7 @@ protected:
     // Passed to the Master in SetUp, so tests can compute chunk boundaries from it
     static constexpr uint64_t kChunkSize = 5 * 1024 * 1024;
 
+    std::shared_ptr<SessionMetricsObserver> m_metrics = std::make_shared<SessionMetricsObserver>();
     std::unique_ptr<MasterServer> m_master;
     std::filesystem::path m_path;
     static constexpr uint16_t port{60610};
@@ -423,4 +446,164 @@ TEST_F(MasterIntegrationTest, ReassignedChunkCountsStatsOnce) {
     EXPECT_EQ(status->stats.min, 20);
     EXPECT_EQ(status->stats.count, 1u);
     EXPECT_EQ(status->stats.errors, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Failure metrics: detected, resumed and recovered
+// ---------------------------------------------------------------------------
+
+TEST_F(MasterIntegrationTest, SessionWithoutCrashHasNoFailures) {
+    FakeWorker worker;
+    ASSERT_TRUE(worker.Connect("127.0.0.1", port));
+    worker.SendHello(1);
+
+    const uint64_t searchId = m_master->StartSearch("a.log", {});
+    const auto task = worker.ReceiveTask(std::chrono::milliseconds(2000));
+    ASSERT_TRUE(task);
+    worker.SendTaskDone(*task);
+
+    ASSERT_TRUE(WaitUntilDone(searchId, std::chrono::milliseconds(5000)));
+    EXPECT_TRUE(Failures(searchId).empty());
+}
+
+TEST_F(MasterIntegrationTest, CrashOfWorkerWithoutTasksIsNotAFailure) {
+    FakeWorker idle;
+    ASSERT_TRUE(idle.Connect("127.0.0.1", port));
+    idle.SendHello(1);
+    // The Worker must be registered as idle before it crashes
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    idle.Crash();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    FakeWorker worker;
+    ASSERT_TRUE(worker.Connect("127.0.0.1", port));
+    worker.SendHello(1);
+    const uint64_t searchId = m_master->StartSearch("a.log", {});
+    const auto task = worker.ReceiveTask(std::chrono::milliseconds(2000));
+    ASSERT_TRUE(task);
+    worker.SendTaskDone(*task);
+
+    ASSERT_TRUE(WaitUntilDone(searchId, std::chrono::milliseconds(5000)));
+    EXPECT_TRUE(Failures(searchId).empty());
+}
+
+TEST_F(MasterIntegrationTest, RecordsResumeOfFirstAndRecoveryOfLastReclaimedTask) {
+    // 3 chunks: Worker A takes 2 and crashes, Worker B does the third one and both reclaimed
+    WriteLogFile("big.log", 2 * kChunkSize + 1);
+
+    FakeWorker workerA;
+    ASSERT_TRUE(workerA.Connect("127.0.0.1", port));
+    workerA.SendHello(2);
+    const uint64_t searchId = m_master->StartSearch("big.log", {});
+    ASSERT_TRUE(workerA.ReceiveTask(std::chrono::milliseconds(2000)));
+    ASSERT_TRUE(workerA.ReceiveTask(std::chrono::milliseconds(2000)));
+
+    workerA.Crash();
+    ASSERT_TRUE(WaitForMetrics(searchId, [](const auto& m) { return m.failures.size() == 1; }));
+
+    // No other Worker yet: the tasks wait in the queue
+    auto failure = Failures(searchId).at(0);
+    EXPECT_EQ(failure.reclaimedTasks, 2u);
+    EXPECT_FALSE(failure.resumedAt);
+    EXPECT_FALSE(failure.recoveredAt);
+
+    FakeWorker workerB;
+    ASSERT_TRUE(workerB.Connect("127.0.0.1", port));
+    workerB.SendHello(1);
+    const auto first = workerB.ReceiveTask(std::chrono::milliseconds(2000));
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(WaitForMetrics(searchId, [](const auto& m) { return m.failures[0].resumedAt.has_value(); }));
+    const auto resumedAt = Failures(searchId).at(0).resumedAt;
+
+    // One of two reclaimed tasks done: not recovered yet, and the second send keeps resumedAt
+    workerB.SendTaskDone(*first);
+    const auto second = workerB.ReceiveTask(std::chrono::milliseconds(2000));
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(WaitForMetrics(searchId, [](const auto& m) { return m.failures[0].recoveredTasks == 1; }));
+    EXPECT_FALSE(Failures(searchId).at(0).recoveredAt);
+
+    // Both reclaimed tasks done, an ordinary one still in progress
+    workerB.SendTaskDone(*second);
+    const auto ordinary = workerB.ReceiveTask(std::chrono::milliseconds(2000));
+    ASSERT_TRUE(ordinary);
+    ASSERT_TRUE(WaitForMetrics(searchId, [](const auto& m) { return m.failures[0].recoveredAt.has_value(); }));
+    const auto recoveredAt = Failures(searchId).at(0).recoveredAt;
+
+    // The ordinary task changes nothing
+    workerB.SendTaskDone(*ordinary);
+    ASSERT_TRUE(WaitUntilDone(searchId, std::chrono::milliseconds(5000)));
+    ASSERT_EQ(Failures(searchId).size(), 1u);
+    failure = Failures(searchId).at(0);
+    EXPECT_EQ(failure.resumedAt, resumedAt);
+    EXPECT_EQ(failure.recoveredAt, recoveredAt);
+    EXPECT_EQ(failure.recoveredTasks, 2u);
+    EXPECT_LE(failure.detectedAt, *failure.resumedAt);
+    EXPECT_LE(*failure.resumedAt, *failure.recoveredAt);
+}
+
+TEST_F(MasterIntegrationTest, CrashHitsEverySessionOfTheWorker) {
+    // Worker A holds one task of each session
+    FakeWorker workerA;
+    ASSERT_TRUE(workerA.Connect("127.0.0.1", port));
+    workerA.SendHello(2);
+    const uint64_t first = m_master->StartSearch("a.log", {});
+    const uint64_t second = m_master->StartSearch("a.log", {});
+    ASSERT_TRUE(workerA.ReceiveTask(std::chrono::milliseconds(2000)));
+    ASSERT_TRUE(workerA.ReceiveTask(std::chrono::milliseconds(2000)));
+
+    workerA.Crash();
+    ASSERT_TRUE(WaitForMetrics(first, [](const auto& m) { return m.failures.size() == 1; }));
+    ASSERT_TRUE(WaitForMetrics(second, [](const auto& m) { return m.failures.size() == 1; }));
+    EXPECT_EQ(Failures(first)[0].failureId, Failures(second)[0].failureId);
+    EXPECT_EQ(Failures(first)[0].reclaimedTasks, 1u);
+    EXPECT_EQ(Failures(second)[0].reclaimedTasks, 1u);
+
+    // Finish only one of the sessions: the other one must stay not recovered
+    FakeWorker workerB;
+    ASSERT_TRUE(workerB.Connect("127.0.0.1", port));
+    workerB.SendHello(1);
+    const auto task = workerB.ReceiveTask(std::chrono::milliseconds(2000));
+    ASSERT_TRUE(task);
+    workerB.SendTaskDone(*task);
+
+    const uint64_t done = task->search_id;
+    const uint64_t waiting = done == first ? second : first;
+    ASSERT_TRUE(WaitUntilDone(done, std::chrono::milliseconds(5000)));
+    EXPECT_TRUE(Failures(done)[0].recoveredAt);
+    EXPECT_FALSE(Failures(waiting)[0].recoveredAt);
+}
+
+TEST_F(MasterIntegrationTest, TaskLostTwiceRecoversBothFailures) {
+    FakeWorker workerA;
+    ASSERT_TRUE(workerA.Connect("127.0.0.1", port));
+    workerA.SendHello(1);
+    const uint64_t searchId = m_master->StartSearch("a.log", {});
+    ASSERT_TRUE(workerA.ReceiveTask(std::chrono::milliseconds(2000)));
+    workerA.Crash();
+
+    FakeWorker workerB;
+    ASSERT_TRUE(workerB.Connect("127.0.0.1", port));
+    workerB.SendHello(1);
+    ASSERT_TRUE(workerB.ReceiveTask(std::chrono::milliseconds(2000)));
+    workerB.Crash();
+    ASSERT_TRUE(WaitForMetrics(searchId, [](const auto& m) { return m.failures.size() == 2; }));
+
+    auto failures = Failures(searchId);
+    EXPECT_NE(failures[0].failureId, failures[1].failureId);
+    EXPECT_TRUE(failures[0].resumedAt);
+    EXPECT_FALSE(failures[0].recoveredAt);      // Worker B never finished it
+    EXPECT_FALSE(failures[1].resumedAt);
+
+    FakeWorker workerC;
+    ASSERT_TRUE(workerC.Connect("127.0.0.1", port));
+    workerC.SendHello(1);
+    const auto task = workerC.ReceiveTask(std::chrono::milliseconds(2000));
+    ASSERT_TRUE(task);
+    workerC.SendTaskDone(*task);
+    ASSERT_TRUE(WaitUntilDone(searchId, std::chrono::milliseconds(5000)));
+
+    failures = Failures(searchId);
+    ASSERT_TRUE(failures[0].recoveredAt);
+    EXPECT_EQ(failures[0].recoveredAt, failures[1].recoveredAt);
+    EXPECT_LT(*failures[0].resumedAt, *failures[1].resumedAt);
 }

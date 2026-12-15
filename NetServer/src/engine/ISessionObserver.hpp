@@ -27,6 +27,28 @@ struct TasksReclaimedEvent {
 };
 
 /**
+ * @brief One reclaimed task sent to a Worker again.
+ *
+ * A task that lost several Workers gives one event per failure it went through.
+ */
+struct TaskResumedEvent {
+    uint64_t sessionId{};           /**< ID of the session the task belongs to. */
+    uint64_t failureId{};           /**< Failure after which the task was reclaimed. */
+    WallClock::time_point at{};     /**< Moment the task was sent. */
+};
+
+/**
+ * @brief One reclaimed task completed by a Worker.
+ *
+ * A task that lost several Workers gives one event per failure it went through.
+ */
+struct TaskRecoveredEvent {
+    uint64_t sessionId{};           /**< ID of the session the task belongs to. */
+    uint64_t failureId{};           /**< Failure after which the task was reclaimed. */
+    WallClock::time_point at{};     /**< Moment the result of the task was merged. */
+};
+
+/**
  * @brief Receives session lifecycle events from the MasterServer (Observer pattern).
  *
  * Every method has an empty default body, so a new event does not break existing
@@ -52,13 +74,35 @@ public:
     virtual void OnSessionFinished(uint64_t sessionId, SessionClock::time_point at) {}
 
     /**
-     * @brief Called after the tasks of a lost Worker have been returned to the queue.
+     * @brief Called when the Master has taken back the tasks of a lost Worker.
      *
-     * Not called for a Worker that had no tasks in progress.
+     * Called before these tasks can be sent again, so it always comes before OnTaskResumed()
+     * and OnTaskRecovered() of the same failure. Not called for a Worker that had no tasks
+     * in progress.
      *
      * @param event Affected session, the failure and the number of reclaimed tasks.
      */
     virtual void OnTasksReclaimed(const TasksReclaimedEvent& event) {}
+
+    /**
+     * @brief Called after each reclaimed task has been sent to a Worker again.
+     *
+     * Tasks can be sent from different threads, so the calls may come in a different order
+     * than their event.at.
+     *
+     * @param event Session, failure and the moment the task was sent.
+     */
+    virtual void OnTaskResumed(const TaskResumedEvent& event) {}
+
+    /**
+     * @brief Called after the result of each reclaimed task has been merged.
+     *
+     * Called before the chunk is counted as done, so a finished session already has all its
+     * recovered tasks reported.
+     *
+     * @param event Session, failure and the moment the result was merged.
+     */
+    virtual void OnTaskRecovered(const TaskRecoveredEvent& event) {}
 
     virtual ~ISessionObserver() = default;
 };

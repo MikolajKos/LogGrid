@@ -104,9 +104,12 @@ protected:
      * @brief Event callback triggered when a Worker disconnects prematurely.
      * 
      * Core of the Fault Tolerance subsystem. Identifies all unacknowledged in-flight tasks
-     * assigned to this Worker, atomically prepends them back to m_pendingTasks, reports them
-     * to the session observers (one TasksReclaimedEvent per affected session), and triggers
+     * assigned to this Worker, reports them to the session observers (one TasksReclaimedEvent
+     * per affected session), prepends them back to m_pendingTasks, and triggers
      * AssignIdleWorkers() to redistribute them to available healthy nodes.
+     *
+     * The report comes before the tasks return to the queue: another thread could otherwise
+     * send one of them before the observers know about the failure.
      * 
      * @param client Shared pointer to the disconnected Worker connection.
      */
@@ -120,7 +123,8 @@ protected:
      * - Worker_TaskDone: Reads the ChunkResult and ignores it if its task_id is not in flight for
      *                    this Worker (late or duplicate result). Otherwise frees a worker slot,
      *                    dispatches the next task, merges the chunk statistics into the session,
-     *                    counts the chunk as done and checks for job completion.
+     *                    reports a reclaimed task as recovered, counts the chunk as done and
+     *                    checks for job completion.
      *
      * A message too short for its expected fields is logged and discarded.
      *
@@ -137,6 +141,7 @@ private:
      * Thread-safe. If m_pendingTasks has items, pops a task, assigns it an incremental task_id,
      * updates in-flight tracking, decrements free slots, and sends it over TCP.
      * If no tasks remain, adds the Worker to m_idleWorkers (if not already queued).
+     * For a reclaimed task, reports a TaskResumedEvent per failure after releasing m_stateMutex.
      * 
      * @param client Target Worker to receive work.
      * @return true if a task was successfully sent; false if no tasks were available.
@@ -278,16 +283,27 @@ private:
 private:
     std::mutex m_stateMutex; /**< Primary mutex protecting all shared scheduler and session state. */
 
-    std::deque<LogSystem::TaskPayload> m_pendingTasks; /**< FIFO queue of chunks waiting to be assigned to Workers. */
+    /**
+     * @brief A task together with the Worker failures it went through.
+     *
+     * Used both in the queue and in flight, so a task that loses several Workers keeps the
+     * whole list. Only payload is sent to a Worker; failureIds stays in the Master.
+     */
+    struct TrackedTask {
+        LogSystem::TaskPayload payload{};
+        std::vector<uint64_t> failureIds{}; /**< Empty for a task that was never reclaimed. */
+    };
+
+    std::deque<TrackedTask> m_pendingTasks; /**< FIFO queue of chunks waiting to be assigned to Workers. */
 
     /** 
      * @brief Map tracking tasks currently in-flight across all active Workers.
      * 
      * Key: Worker client ID (uint32_t).
-     * Value: Inner map mapping task_id (uint64_t) to the assigned TaskPayload.
+     * Value: Inner map mapping task_id (uint64_t) to the assigned TrackedTask.
      * Used for Fault Tolerance recovery upon node disconnect.
      */
-    std::unordered_map<uint32_t, std::unordered_map<uint64_t, LogSystem::TaskPayload>> m_inFlightTasks;
+    std::unordered_map<uint32_t, std::unordered_map<uint64_t, TrackedTask>> m_inFlightTasks;
 
     /** 
      * @brief Queue of connected Workers that currently have zero assigned tasks and are awaiting work.

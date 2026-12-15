@@ -43,11 +43,35 @@ public:
     void OnTasksReclaimed(const TasksReclaimedEvent& event) override;
 
     /**
+     * @brief Records when the first reclaimed task of a failure was sent again.
+     * @param event Session, failure and the moment the task was sent.
+     * @throws std::invalid_argument if the session or the failure was not recorded.
+     */
+    void OnTaskResumed(const TaskResumedEvent& event) override;
+
+    /**
+     * @brief Counts a recovered task and records when the last one of a failure was completed.
+     * @param event Session, failure and the moment the result was merged.
+     * @throws std::invalid_argument if the session or the failure was not recorded.
+     */
+    void OnTaskRecovered(const TaskRecoveredEvent& event) override;
+
+    /**
      * @brief Returns a copy of the metrics of one session.
      * @param searchId ID of the session.
      * @return The metrics, or std::nullopt if no start was recorded for this session.
      */
     std::optional<SessionMetrics> GetMetrics(const uint64_t searchId) const override;
+
+private:
+    /**
+     * @brief Finds the record of one failure in one session. The caller must hold m_mutex.
+     * @param sessionId ID of the session.
+     * @param failureId ID of the failure.
+     * @return Reference to the record inside m_metrics.
+     * @throws std::invalid_argument if the session or the failure was not recorded.
+     */
+    FailureMetrics& FindFailure(uint64_t sessionId, uint64_t failureId);
 
 private:
     std::unordered_map<uint64_t, SessionMetrics> m_metrics;
