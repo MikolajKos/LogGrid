@@ -1,4 +1,4 @@
-"""Measure Flink telemetry with and without a TaskManager failure (issue #61)."""
+"""Compare Flink job durations with and without the loss of an active TaskManager."""
 
 import argparse
 import datetime
@@ -24,6 +24,11 @@ STATS = ("count", "errors", "scale", "sum_scaled", "min_scaled", "max_scaled")
 
 
 def run(argv, *, env=None, timeout=30):
+    """Run a command and return its standard output with surrounding whitespace removed.
+
+    A nonzero exit code raises RuntimeError with the end of the command output. The caller can
+    supply a cluster-specific environment and override the timeout in seconds.
+    """
     proc = subprocess.run(argv, env=env, timeout=timeout, capture_output=True, text=True)
     if proc.returncode:
         raise RuntimeError(f"{' '.join(map(str, argv))}: {(proc.stderr or proc.stdout).strip()[-1500:]}")
@@ -31,11 +36,22 @@ def run(argv, *, env=None, timeout=30):
 
 
 def get_json(url):
+    """Fetch and decode one JSON response from the Flink REST API.
+
+    The three-second request timeout limits a single poll. The monitor tracks the overall job
+    deadline separately.
+    """
     with urllib.request.urlopen(url, timeout=3) as response:
         return json.load(response)
 
 
 def read_stats(output):
+    """Extract the TelemetryJob result from the Flink client's mixed log output.
+
+    Ignore ordinary log messages and look for JSON objects containing a count. Require exactly
+    one such object with all six statistics so a run cannot accidentally report another result.
+    """
+    # The CLI mixes logs with the JSON result. Accept only one complete summary.
     summaries = []
     for line in output.splitlines():
         if line.startswith("{"):
@@ -51,6 +67,11 @@ def read_stats(output):
 
 
 def validate_stats(actual, reference):
+    """Check the Flink result against the statistics computed by ref.py.
+
+    Compare both types and values to preserve fixed-point precision. Raise RuntimeError on
+    overflow or a mismatch, even if Python would consider an integer and a float equal.
+    """
     if actual.get("overflow", False):
         raise RuntimeError("sum overflow")
     wrong = [field for field in STATS if
@@ -60,7 +81,12 @@ def validate_stats(actual, reference):
 
 
 def live_subtasks(job, fetch_vertex):
-    """Prefer a RUNNING Split Reader, then another RUNNING subtask."""
+    """Yield active pieces of work and the operators they belong to.
+
+    Each pair contains a vertex ID and a subtask record identifying its TaskManager. Inspect
+    split readers first, then other operators. Skip subtasks that finished between the job
+    overview and the detailed REST request.
+    """
     vertices = sorted(job["vertices"], key=lambda v: "Split Reader" not in v["name"])
     for vertex in vertices:
         if not vertex.get("tasks", {}).get("RUNNING", 0):
@@ -71,9 +97,13 @@ def live_subtasks(job, fetch_vertex):
 
 
 def container_for(task, containers):
-    """Map REST's identity to exactly one container from this Compose project."""
+    """Find the Docker container running the selected Flink subtask.
+
+    Match the TaskManager ID against container IDs, hostnames or the host part of an address
+    such as 172.20.0.4:41441-abcdef. Return the full container ID only if exactly one candidate
+    matches.
+    """
     identity = task["taskmanager-id"]
-    # Flink 2.3 resource IDs default to IP:rpcPort-randomSuffix.
     host = identity.rsplit(":", 1)[0].strip("[]") if ":" in identity else ""
     matches = []
     for container in containers:
@@ -88,10 +118,19 @@ def container_for(task, containers):
 
 
 class Cluster:
+    """Manage the Docker Compose cluster for one benchmark run.
+
+    Each run gets its own project name and local REST port. The JobManager coordinates the job
+    and exposes its state. TaskManagers execute the work and are the only containers eligible
+    for failure injection.
+    """
     def __init__(self, dataset, workers, restart):
+        """Prepare the Compose command and environment without starting containers.
+
+        Mount the dataset directory and choose the restart policy. The fixed-delay option allows
+        three retries with a two-second delay and restarts the entire job after a failure.
+        """
         self.workers = workers
-        # A fresh project and random loopback port per run; no preexisting cluster
-        # is stopped, reused, or put on the list of possible kill targets.
         self.env = {**os.environ, "FLINK_DATA_DIR": str(dataset.parent),
                     "FLINK_REST_BIND": "127.0.0.1::8081"}
         self.env.pop("COMPOSE_PROFILES", None)
@@ -106,6 +145,11 @@ class Cluster:
                         str(FLINK / "docker-compose.yml"), "-p", "loggrid61-" + uuid.uuid4().hex[:12]]
 
     def start(self):
+        """Start the requested workers and wait until Flink can schedule the job.
+
+        Discover the local REST port assigned by Docker. Poll the JobManager until all workers
+        register and each contributes two available execution slots.
+        """
         run(self.compose + ["up", "-d", "--pull", "never", "--scale",
                             f"taskmanager={self.workers}", "jobmanager", "taskmanager"],
             env=self.env, timeout=90)
@@ -126,9 +170,15 @@ class Cluster:
         raise RuntimeError("Flink did not register the expected TaskManagers and slots")
 
     def get(self, path):
+        """Read a REST path such as /overview from this run's JobManager."""
         return get_json(self.url + path)
 
     def start_job(self, jar, dataset, parallelism, output):
+        """Copy the job JAR into the cluster and submit it through the Flink CLI.
+
+        Return the running client process so monitor can poll Flink concurrently. The client
+        writes logs and the final JSON result to the supplied output file.
+        """
         run(self.compose + ["cp", str(jar), "jobmanager:/tmp/benchmark.jar"], env=self.env)
         return subprocess.Popen(self.compose + [
             "exec", "-T", "jobmanager", "flink", "run", "-p", str(parallelism),
@@ -136,6 +186,12 @@ class Cluster:
         ], env=self.env, stdout=output, stderr=subprocess.STDOUT)
 
     def kill(self, task):
+        """Stop the TaskManager hosting the selected subtask and return its short Docker ID.
+
+        Restrict candidates to running workers in this Compose project. Verify their labels
+        before matching the REST identity because unrelated Docker networks can reuse IP
+        addresses.
+        """
         ids = run(self.compose + ["ps", "-q", "--status", "running", "taskmanager"],
                   env=self.env).splitlines()
         if not ids:
@@ -150,10 +206,22 @@ class Cluster:
         return victim[:12]
 
     def down(self):
+        """Remove this run's Compose containers and network, including stopped workers."""
         run(self.compose + ["down", "--remove-orphans"], env=self.env, timeout=45)
 
 
 def monitor(cluster, client, threshold_ms, timeout):
+    """Track one job and optionally interrupt a worker once Flink reaches threshold_ms.
+
+    A threshold of None selects a baseline run. For a fault run, remember the operator, subtask
+    index and attempt number before checking whether a later attempt of that same subtask
+    finished successfully.
+
+    Return the REST duration in milliseconds, whether recovery was confirmed, whether a worker
+    was killed and the local deadline for the CLI client. Raise on timeout or an unsuccessful
+    terminal state.
+    """
+    # The local clock limits the wait. Flink supplies the measured job duration.
     deadline = time.monotonic() + timeout
     job_path = None
     killed = None
@@ -202,6 +270,14 @@ def monitor(cluster, client, threshold_ms, timeout):
 
 
 def scenario(args, reference, fraction, target):
+    """Run one isolated experiment and return its measurements as a CSV row.
+
+    The fraction labels the scenario in the CSV. The target gives monitor the corresponding time
+    in milliseconds. Use REST for elapsed time and the CLI summary for comparison with ref.py.
+
+    A correct fault run is INVALID if the job finished too early or no retry was confirmed.
+    Record execution and setup errors in the row and always attempt to tear down the cluster.
+    """
     row = {"kill_at": fraction, "kill_count": int(fraction is not None),
            "ref_count": reference["count"]}
     cluster = Cluster(args.dataset, args.workers, args.restart)
@@ -249,6 +325,12 @@ def scenario(args, reference, fraction, target):
 
 
 def main():
+    """Plan a benchmark series and write each run to the shared LogGrid CSV format.
+
+    Compute the reference once, then run all baselines before injecting failures. A kill
+    fraction of 0.5 means half the mean baseline duration, regardless of how many rows Flink has
+    processed. Exit unsuccessfully if any run fails to pass.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=FLINK / "data/ch60x8.csv")
     parser.add_argument("--jar", type=Path, default=FLINK / "job/target/flink-job-1.0.0-SNAPSHOT.jar")
@@ -283,6 +365,7 @@ def main():
                    worker_cpus=2, worker_threads=2, chunk_mb=5)
 
     def record(fraction, target=None):
+        """Run one scenario, append its result and experiment metadata to CSV, and return the row."""
         row = scenario(args, reference, fraction, target)
         append_csv(csv_path, {**context, **row,
                             "timestamp": datetime.datetime.now().isoformat(timespec="seconds")})
