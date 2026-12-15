@@ -3,27 +3,34 @@ package org.loggrid;
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.functions.AggregateFunction;
+import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.connector.file.src.FileSource;
 import org.apache.flink.connector.file.src.reader.TextLineInputFormat;
+import org.apache.flink.core.fs.FileInputSplit;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.legacy.io.TextInputFormat;
+
+import java.io.IOException;
 
 public class TelemetryJob {
+    private static final long SPLIT_BYTES = 5L * 1024 * 1024;
     private static final long SCALE = 10_000_000_000L;
     //The parser limits the magnitude to Long.MAX_VALUE, so Long.MIN_VALUE always signals an error.
     private static final long INVALID = Long.MIN_VALUE;
 
     public static void main(String[] args) throws Exception {
+        boolean control = args.length == 2 && args[1].equals("--file-source");
+        if ((args.length != 1 && !control) || args[0].isBlank() || args[0].startsWith("--")) {
+            throw new IllegalArgumentException("Usage: TelemetryJob <input> [--file-source]");
+        }
         var env = StreamExecutionEnvironment.getExecutionEnvironment();
         env.setRuntimeMode(RuntimeExecutionMode.BATCH);
-
-        String input = args.length == 0 ? "/data/logs/ch60x8.csv" : args[0];
-        if (args.length == 0 && !java.nio.file.Files.exists(java.nio.file.Path.of(input))
-                && java.nio.file.Files.isRegularFile(java.nio.file.Path.of("/data/ch60x8.csv"))) {
-            input = "/data/ch60x8.csv";
-        }
-        var source = FileSource.forRecordStreamFormat(new TextLineInputFormat(), new Path(input)).build();
-        var lines = env.fromSource(source, WatermarkStrategy.noWatermarks(), "Telemetry CSV");
+        var input = new Path(args[0]);
+        var lines = control
+                ? env.fromSource(FileSource.forRecordStreamFormat(new TextLineInputFormat(), input).build(),
+                        WatermarkStrategy.noWatermarks(), "Telemetry CSV")
+                : env.createInput(new ChunkInputFormat(input), Types.STRING);
 
         //Aggregate locally so the client receives one summary per partition instead of every row.
         var partials = lines.fullWindowPartition().aggregate(new TelemetryAggregate());
@@ -34,6 +41,31 @@ public class TelemetryJob {
             }
         }
         System.out.println(total.toJson());
+    }
+
+    // setNumSplits redistributes bytes evenly. LogGrid fixes every start offset at i * 5 MiB.
+    static final class ChunkInputFormat extends TextInputFormat {
+        ChunkInputFormat(Path input) {
+            super(input);
+        }
+
+        @Override
+        public FileInputSplit[] createInputSplits(int minNumSplits) throws IOException {
+            var input = getFilePaths()[0];
+            var file = input.getFileSystem().getFileStatus(input);
+            if (file.isDir()) {
+                throw new IOException("Expected a single CSV file. Use --file-source for a directory.");
+            }
+            long size = file.getLen();
+            int count = Math.toIntExact(1 + (size - 1) / SPLIT_BYTES);
+            var splits = new FileInputSplit[count];
+            for (int i = 0; i < count; i++) {
+                long start = i * SPLIT_BYTES;
+                splits[i] = new FileInputSplit(i, file.getPath(), start,
+                        Math.min(SPLIT_BYTES, size - start), new String[0]);
+            }
+            return splits;
+        }
     }
 
     /**
@@ -48,7 +80,8 @@ public class TelemetryJob {
             start = comma + 1;
         }
 
-        int end = line.endsWith("\r") ? line.length() - 1 : line.length();
+        // The input format already removes the CR in CRLF. A second CR is invalid.
+        int end = line.length();
         boolean negative = start < end && line.charAt(start) == '-';
         if (negative) start++;
         if (start >= end || line.charAt(start) == '.') return INVALID;

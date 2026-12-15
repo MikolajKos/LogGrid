@@ -1,0 +1,99 @@
+package org.loggrid;
+
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.fs.Path;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+public class TelemetryJobTest {
+    @Rule
+    public TemporaryFolder temp = new TemporaryFolder();
+
+    @Test
+    public void parsesFixedPointValuesExactly() {
+        assertThat(TelemetryJob.parseLine("a,b,c,12")).isEqualTo(120_000_000_000L);
+        assertThat(TelemetryJob.parseLine("a,b,c,-1.23")).isEqualTo(-12_300_000_000L);
+        assertThat(TelemetryJob.parseLine("a,b,c,0.0000000001")).isEqualTo(1);
+        assertThat(TelemetryJob.parseLine("a,b,c,922337203.6854775807")).isEqualTo(Long.MAX_VALUE);
+    }
+
+    @Test
+    public void rejectsMalformedRowsAndOverflow() {
+        for (String line : new String[]{"a,b,1", "a,b,c,", "a,b,c,.5", "a,b,c,1.", "a,b,c,+1",
+                "a,b,c,1,2", "a,b,c,0.12345678901", "a,b,c,-922337203.6854775808", "a,b,c,922337204"}) {
+            assertThat(TelemetryJob.parseLine(line)).as(line).isEqualTo(Long.MIN_VALUE);
+        }
+    }
+
+    @Test
+    public void requiresInputPath() {
+        assertThatThrownBy(() -> TelemetryJob.main(new String[0]))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Usage");
+    }
+
+    @Test
+    public void splitsOneFileAtFiveMiBIntervals() throws Exception {
+        var file = temp.newFile();
+        var path = new Path(file.toURI());
+        var format = new TelemetryJob.ChunkInputFormat(path);
+        long chunk = 5L * 1024 * 1024;
+        try (var data = new RandomAccessFile(file, "rw")) {
+            assertThat(format.createInputSplits(4)).hasSize(1);
+            data.setLength(chunk);
+            assertThat(format.createInputSplits(4)).hasSize(1);
+            data.setLength(2 * chunk + 1);
+            var splits = format.createInputSplits(4);
+            assertThat(splits).hasSize(3);
+            for (int i = 0; i < splits.length; i++) {
+                assertThat(splits[i].getStart()).isEqualTo(i * chunk);
+                assertThat(splits[i].getLength()).isEqualTo(i == 2 ? 1 : chunk);
+            }
+        }
+    }
+
+    private TelemetryJob.Stats read(String text) throws Exception {
+        var file = temp.newFile();
+        Files.writeString(file.toPath(), text);
+        var format = new TelemetryJob.ChunkInputFormat(new Path(file.toURI()));
+        format.configure(new Configuration());
+        var stats = new TelemetryJob.Stats();
+        for (var split : format.createInputSplits(4)) {
+            format.open(split);
+            try {
+                String line;
+                while ((line = format.nextRecord("")) != null) {
+                    stats.add(TelemetryJob.parseLine(line));
+                }
+            } finally {
+                format.close();
+            }
+        }
+        return stats;
+    }
+
+    @Test
+    public void removesExactlyOneCarriageReturn() throws Exception {
+        var stats = read("a,b,c,1\r\n,,,2\r\r\n,,,3\n");
+        assertThat(stats.count).isEqualTo(2);
+        assertThat(stats.errors).isOne();
+        assertThat(stats.sum).isEqualTo(40_000_000_000L);
+    }
+
+    @Test
+    public void readsBoundaryRowsOnceWithOrWithoutFinalNewline() throws Exception {
+        for (int offset : new int[]{-1, 0, 1}) {
+            String prefix = "x".repeat(5 * 1024 * 1024 - 5 + offset) + ",,,1\n";
+            var stats = read(prefix + ",,,2\n,,,3");
+            assertThat(stats.count).isEqualTo(3);
+            assertThat(stats.errors).isZero();
+            assertThat(stats.sum).isEqualTo(60_000_000_000L);
+        }
+    }
+}
