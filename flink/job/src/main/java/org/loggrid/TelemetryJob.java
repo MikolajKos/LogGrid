@@ -117,6 +117,7 @@ public class TelemetryJob {
         public long count;
         public long errors;
         public long sum;
+        public boolean overflow;
         public long min = Long.MAX_VALUE;
         public long max = Long.MIN_VALUE;
 
@@ -126,24 +127,35 @@ public class TelemetryJob {
                 return;
             }
             count++;
-            sum = Math.addExact(sum, value);
+            addToSum(value);
             min = Math.min(min, value);
             max = Math.max(max, value);
+        }
+
+        private void addToSum(long value) {
+            // Like LogGrid, keep counting after overflow and never publish a wrapped sum.
+            try {
+                sum = Math.addExact(sum, value);
+            } catch (ArithmeticException e) {
+                overflow = true;
+            }
         }
 
         void merge(Stats other) {
             count += other.count;
             errors += other.errors;
-            sum = Math.addExact(sum, other.sum);
+            overflow |= other.overflow;
+            addToSum(other.sum);
             min = Math.min(min, other.min);
             max = Math.max(max, other.max);
         }
 
         String toJson() {
             return """
-                    {"count":%d,"errors":%d,"sum_scaled":%d,"min_scaled":%s,"max_scaled":%s,"scale":%d,"sum":%s}"""
-                    .formatted(count, errors, sum, count == 0 ? null : min,
-                            count == 0 ? null : max, SCALE, java.math.BigDecimal.valueOf(sum, 10));
+                    {"count":%d,"errors":%d,"sum_scaled":%s,"min_scaled":%s,"max_scaled":%s,"scale":%d,"sum":%s%s}"""
+                    .formatted(count, errors, overflow ? null : sum, count == 0 ? null : min,
+                            count == 0 ? null : max, SCALE, overflow ? null : java.math.BigDecimal.valueOf(sum, 10),
+                            overflow ? ",\"overflow\":true" : "");
         }
     }
 

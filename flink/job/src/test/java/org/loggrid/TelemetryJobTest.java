@@ -96,4 +96,20 @@ public class TelemetryJobTest {
             assertThat(stats.sum).isEqualTo(60_000_000_000L);
         }
     }
+
+    @Test
+    public void preservesOverflowAcrossRowsAndPartitions() {
+        var left = new TelemetryJob.Stats();
+        left.add(Long.MAX_VALUE);
+        var right = new TelemetryJob.Stats();
+        right.add(1);
+        left.merge(right);
+        assertThat(left.overflow).isTrue();
+        right.add(Long.MAX_VALUE);
+        right.add(-1);
+        var total = new TelemetryJob.Stats();
+        total.merge(right);
+        assertThat(total.count).isEqualTo(3);
+        assertThat(total.toJson()).contains("\"overflow\":true", "\"sum_scaled\":null", "\"sum\":null");
+    }
 }
