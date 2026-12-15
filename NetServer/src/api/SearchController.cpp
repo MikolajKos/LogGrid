@@ -3,8 +3,10 @@
 #include "protocol/LogSearchCommon.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 using Status = httplib::StatusCode;
 
@@ -79,10 +81,42 @@ namespace {
     }
 
     /**
+     * @brief Converts a wall-clock moment to milliseconds since 1970-01-01 UTC.
+     * @param at Moment to convert.
+     * @return Whole milliseconds; the part below one millisecond is dropped.
+     */
+    int64_t ToEpochMs(const WallClock::time_point at) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
+    }
+
+    /**
+     * @brief Converts the Worker failures of one session to a JSON array.
+     *
+     * detectedAtMs is in epoch milliseconds, so clients can compare it with their own clock,
+     * e.g. with the time of the kill in bench/kill_worker.py.
+     *
+     * @param failures Failures from the session metrics.
+     * @return One object per failure in the same order; an empty array without failures.
+     */
+    nlohmann::json FailuresToJson(const std::vector<FailureMetrics>& failures) {
+        nlohmann::json json = nlohmann::json::array();
+
+        for (const auto& failure : failures) {
+            json.push_back({
+                { "detectedAtMs",   ToEpochMs(failure.detectedAt) },
+                { "reclaimedTasks", failure.reclaimedTasks }
+            });
+        }
+
+        return json;
+    }
+
+    /**
      * @brief Converts the metrics of one session to the "metrics" object of the status response.
      *
      * durationMs is an integer in milliseconds; throughputMiBps is a double in MiB/s
-     * (1 MiB = 1024 * 1024 bytes). Both are null while the session runs.
+     * (1 MiB = 1024 * 1024 bytes). Both are null while the session runs. failures is an array
+     * with one object per Worker failure that took tasks of this session.
      *
      * @param metrics Metrics from the provider, or std::nullopt if none were recorded.
      * @return The metrics object, or null if no metrics were recorded for the session.
@@ -95,7 +129,8 @@ namespace {
 
         nlohmann::json json = {
             { "durationMs", durationMs ? nlohmann::json(durationMs->count()) : nlohmann::json(nullptr) },
-            { "throughputMiBps", throughputMiBps ? nlohmann::json(*throughputMiBps) : nlohmann::json(nullptr) }
+            { "throughputMiBps", throughputMiBps ? nlohmann::json(*throughputMiBps) : nlohmann::json(nullptr) },
+            { "failures", FailuresToJson(metrics->failures) }
         };
 
         return json;
