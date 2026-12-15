@@ -95,3 +95,64 @@ docker compose exec -T jobmanager flink run -p 4 /tmp/job.jar /data/parts --file
 
 - In `BATCH` mode Flink chooses the parallelism of each operator from the input size (adaptive batch scheduler), and `parallelism.default` is only the upper limit. A small input such as the test job runs on 1 slot. The statistics commands above explicitly request parallelism 4.
 - Times measured on macOS (Docker Desktop) are not comparable with `bench/results/`. Comparison runs are done on the same Linux machine as the LogGrid measurements.
+
+## TaskManager recovery benchmark (#61)
+
+Run from the repository root after building the TelemetryJob JAR and making
+`flink:2.3.1-java17` available locally. No Python dependencies beyond the
+standard library are needed.
+
+```bash
+mvn -f flink/job/pom.xml package
+python3 bench/kill_taskmanager.py --dataset flink/data/ch60x8.csv --kill-at --repeat 2
+python3 bench/kill_taskmanager.py --dataset flink/data/ch60x8.csv --repeat 3 \
+    --csv /tmp/flink-kill.csv
+python3 bench/plot_kill_worker.py /tmp/flink-kill.svg /tmp/flink-kill.csv
+python3 -m unittest discover -s bench/tests -v
+```
+
+The runner reads the input with `tools/reference/ref.py` once per series and
+checks the six exact fields of each completed run (including the scaled integer
+sum). Overflow is a failed run. An attached CLI client supplies the JSON
+summary; the job duration comes from the JobManager REST API in milliseconds,
+not from the CLI, Docker startup, or the reference calculation. The CSV stores
+that duration in seconds, just like the LogGrid plotter expects.
+
+By default both baseline and fault runs use an explicit fixed-delay
+restart strategy (three allowed attempts, two-second delay) and full
+failover. Full failover rebuilds intermediate partitions instead of assuming
+the lost TaskManager can still serve them. The policy is supplied
+only to the isolated benchmark JobManager. `--restart cluster-default`
+leaves the image's strategy untouched; a failed recovery under that mode is
+still an actual failed result, not a bucket of successful timings. Heartbeat
+settings remain unchanged in #61. Keep the restart strategy fixed within each
+series and use separate files for different configurations.
+
+The runner does all baseline runs first. By default it schedules failures at
+25%, 50%, and 75% of their mean REST duration, **not** at measured percentages of
+CSV rows or splits. Once that time is reached it picks a TaskManager with a
+`RUNNING` subtask, preferring a Split Reader. The target must belong to the
+current benchmark Compose project. The run is `PASS` only if the selected
+subtask finishes on a later attempt and the statistics match the reference.
+A finished job without a qualifying kill or retry is `INVALID`, not a fast
+recovery. An unsuccessful job or wrong statistics is `FAIL`. Bad or invalid
+scenarios give a nonzero exit status; completed rows stay in the CSV.
+
+Every scenario uses a fresh Compose project and a random loopback REST port.
+It starts only its JobManager and TaskManagers and tears down only that project.
+The default is two workers with two slots each and job parallelism 2, leaving
+two surviving slots after a kill. Baselines in a mixed series use the same
+parallelism. For a four-way fault run, choose at least three TaskManagers with
+`--workers 3 --parallelism 4` (different resources); a two-worker, four-way
+run is allowed with the empty `--kill-at` baseline option. Keep the parallelism,
+worker count, input and host fixed across the runs you want to compare.
+
+The header matches `bench/kill_worker.py` exactly. Flink leaves
+`killed_at_chunk`, `failed_chunks`, and `chunks` empty: a time estimate and
+Flink task attempts are not LogGrid chunk counters. `reclaimed` records 1
+only when the selected subtask finished on a later attempt, otherwise 0 when
+statistics were validated. The console records the planned and observed
+kill time. In the shared header, Flink reports configured task slots per
+TaskManager as `worker_threads`, not a count of JVM threads. Use one CSV per setup; the plotter drops each series' first row as
+warm-up and ignores non-PASS rows. Use its normal mode to draw baseline and
+failure scenarios, and its `--compare` mode only for comparing baselines.
