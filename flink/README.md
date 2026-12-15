@@ -59,7 +59,39 @@ Stop and remove the containers:
 docker compose down
 ```
 
+## Telemetry statistics (#60)
+
+From `flink/`, with JDK 17, Maven and the cluster above running, place
+`ch60x8.csv` in the mounted data directory (default: `flink/data/`). Run:
+
+```bash
+mvn -f job/pom.xml package
+docker compose cp job/target/flink-job-1.0.0-SNAPSHOT.jar jobmanager:/tmp/job.jar
+docker compose exec -T jobmanager flink run -p 4 /tmp/job.jar /data/ch60x8.csv
+```
+
+The input path is required and must be visible inside all containers.
+The client prints one JSON summary. If a partial or merged sum overflows,
+the job keeps counting and reports `"overflow":true` with both sums set to
+`null`. Exclude such runs from the benchmark. Compare the integer fields, including
+`sum_scaled`, with `python3 ../tools/reference/ref.py data/ch60x8.csv`.
+
+The main run uses Flink 2.3.1's legacy `TextInputFormat` because it can split
+one CSV across readers. The job sets byte ranges at exact 5 MiB intervals,
+matching LogGrid. Only the last range can be shorter. The reader finishes
+a line crossing a boundary so each record contributes once.
+For the benchmark CSV, check that the four **Split Reader** subtasks in the
+Web UI receive 993 full splits and one 192,456-byte tail (994 total). The single source task enumerates splits.
+
+For a control run, put the same rows in eight separate files under
+`data/parts/`, splitting only between lines. Keep unrelated files out of that
+directory. The modern `FileSource` with `TextLineInputFormat` assigns whole files:
+
+```bash
+docker compose exec -T jobmanager flink run -p 4 /tmp/job.jar /data/parts --file-source
+```
+
 ## Notes
 
-- In `BATCH` mode Flink chooses the parallelism of each operator from the input size (adaptive batch scheduler), and `parallelism.default` is only the upper limit. A small input such as the test job runs on 1 slot. For the comparison with LogGrid the parallelism should be fixed; this is decided together with the statistics job.
+- In `BATCH` mode Flink chooses the parallelism of each operator from the input size (adaptive batch scheduler), and `parallelism.default` is only the upper limit. A small input such as the test job runs on 1 slot. The statistics commands above explicitly request parallelism 4.
 - Times measured on macOS (Docker Desktop) are not comparable with `bench/results/`. Comparison runs are done on the same Linux machine as the LogGrid measurements.
