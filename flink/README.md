@@ -8,7 +8,7 @@ Apache Flink in Docker, used as the baseline in the LogGrid vs Flink comparison 
 |---|---|
 | Image | `flink:2.3.1-java17` (Flink 2.3.1, Java 17), the same for every service |
 | JobManager | 1, Web UI and REST API on port 8081 |
-| TaskManagers | 2, each with 2 slots and a limit of 2 CPUs and 2 GB of memory |
+| TaskManagers | 2, each with 2 slots and a 2-CPU limit and no Docker memory limit |
 | Default parallelism | 4 (`parallelism.default`), one task per slot |
 | Data | `FLINK_DATA_DIR` mounted read-only at `/data` in the JobManager and the TaskManagers |
 
