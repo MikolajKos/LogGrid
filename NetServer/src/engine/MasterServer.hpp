@@ -104,7 +104,8 @@ protected:
      * @brief Event callback triggered when a Worker disconnects prematurely.
      * 
      * Core of the Fault Tolerance subsystem. Identifies all unacknowledged in-flight tasks
-     * assigned to this Worker, atomically prepends them back to m_pendingTasks, and triggers
+     * assigned to this Worker, atomically prepends them back to m_pendingTasks, reports them
+     * to the session observers (one TasksReclaimedEvent per affected session), and triggers
      * AssignIdleWorkers() to redistribute them to available healthy nodes.
      * 
      * @param client Shared pointer to the disconnected Worker connection.
@@ -309,6 +310,7 @@ private:
     
     uint64_t m_nextSearchId{0}; /**< Monotonically increasing counter for assigning unique search IDs. */
     uint64_t m_nextTaskId{0}; /**< Monotonically increasing counter for assigning unique task IDs. */
+    uint64_t m_nextFailureId{0}; /**< Monotonically increasing counter for assigning unique IDs to Worker failures that had tasks in progress. */
 
     const uint64_t m_chunkSize; /**< Chunk size in bytes from MasterConfig, greater than 0. */
 

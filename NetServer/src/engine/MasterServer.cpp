@@ -250,6 +250,10 @@ bool MasterServer::OnClientConnect(std::shared_ptr<olc::net::connection<LogSyste
 
 void MasterServer::OnClientDisconnect(std::shared_ptr<olc::net::connection<LogSystem::LogSearchMsg>> client) {
     uint32_t clientID = client->GetID();
+    
+    const auto detectedAt = WallClock::now();
+    uint64_t failureId{0};
+    std::unordered_map<uint64_t, uint64_t> reclaimedBySession; // <sessionId, taskCount>
 
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -262,14 +266,29 @@ void MasterServer::OnClientDisconnect(std::shared_ptr<olc::net::connection<LogSy
         auto it = m_inFlightTasks.find(clientID);
         
         if (it != m_inFlightTasks.end()) {
+            failureId = ++m_nextFailureId;
             for (const auto& task : it->second) {
                 m_pendingTasks.push_front(task.second);
+                ++reclaimedBySession[task.second.search_id];
             }
             
             // Erasing old client because new one will be woken up
             m_inFlightTasks.erase(it);
             std::cout << "[MASTER] Fault Tolerance triggered. Reclaimed task from lost Worker ID: " << clientID << "\n";
         }
+    }
+    
+    for (const auto& [sessionId, taskCount] : reclaimedBySession) {
+        const TasksReclaimedEvent event {
+            .sessionId = sessionId,
+            .failureId = failureId,
+            .taskCount = taskCount,
+            .at = detectedAt
+        };
+
+        m_sessionObservers.Notify([&event](ISessionObserver& obs) {
+            obs.OnTasksReclaimed(event);
+        });
     }
     
     AssignIdleWorkers();
