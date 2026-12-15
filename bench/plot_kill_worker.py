@@ -1,12 +1,19 @@
 """Plots session times from kill_worker.py CSV files as a standalone SVG.
 
-One column per scenario (no failure, kill after 75/50/25% of chunks): a bar for
-the mean with an error bar of one standard deviation. Only PASS runs are used.
-The first run of every series is dropped as a warm-up (cold page cache, fresh
-images). A series starts at the first row of a file and after any idle gap of
-more than WARMUP_GAP_S between two runs, so a file with appended series loses
-each series' cold run. kill_worker.py stamps a row when the run ends, so the idle
-gap is the time between two stamps minus the later run's own duration.
+One column per scenario (no failure, kill at 75/50/25%): a bar for the mean with
+an error bar of one standard deviation. Only PASS runs are used. The time is the
+one seen by the client: wall_ms, or time_s in files written before 2026-12-15.
+
+The kill fraction means a share of the mean failure-free job time in files with
+wall_ms and a share of the chunks in older ones, so the two cannot be mixed in one
+chart with kill runs.
+
+Warm-up runs (cold page cache, fresh images) are left out. New files mark them in
+the warmup column. In older files the first run of every series is dropped: a
+series starts at the first row of a file and after any idle gap of more than
+WARMUP_GAP_S between two runs, so a file with appended series loses each series'
+cold run. kill_worker.py stamps a row when the run ends, so the idle gap is the
+time between two stamps minus the later run's own duration.
 
 With --compare, each LABEL=FILE pair becomes one bar of runs without a failure,
 for example the same setup before and after a code change; the label above each
@@ -32,23 +39,37 @@ COLORS = {
              "grid": "#333333", "bar": "#338ced", "dot": "#338ced"},
 }
 
-SCENARIOS = [("", "no failure"), ("0.75", "kill after 75%"),
-             ("0.5", "kill after 50%"), ("0.25", "kill after 25%")]
+SCENARIOS = [("", "no failure"), ("0.75", "kill at 75%"),
+             ("0.5", "kill at 50%"), ("0.25", "kill at 25%")]
 
 # Between two runs of one series only the cluster restart passes (well under this);
 # a longer idle gap starts a new series
 WARMUP_GAP_S = 120
 
 
+def has_new_columns(row):
+    """True for files written since 2026-12-15 (wall_ms, warmup, kill_at as a share of time)."""
+    return "wall_ms" in row
+
+
+def run_seconds(row):
+    """Client time of a run in seconds; 0 for a row without a time (ERROR)."""
+    if has_new_columns(row):
+        return float(row["wall_ms"] or 0) / 1000
+    return float(row["time_s"] or 0)
+
+
 def warm_rows(path):
-    """Rows of one CSV file without the first run of each series."""
+    """Rows of one CSV file without the warm-up runs."""
     with open(path, newline="") as f:
         rows = list(csv.DictReader(f))
+    if rows and has_new_columns(rows[0]):
+        yield from (r for r in rows if r["warmup"] != "1")
+        return
     previous = None
     for r in rows:
         stamp = datetime.datetime.fromisoformat(r["timestamp"])
-        run_s = float(r["time_s"]) if r["time_s"] else 0.0  # empty for ERROR rows
-        idle = None if previous is None else (stamp - previous).total_seconds() - run_s
+        idle = None if previous is None else (stamp - previous).total_seconds() - run_seconds(r)
         warm_up = idle is None or idle > WARMUP_GAP_S
         previous = stamp
         if not warm_up:
@@ -56,9 +77,13 @@ def warm_rows(path):
 
 
 def load_runs(paths):
-    """Times per scenario, the first PASS row for the subtitle, and the count of skipped non-PASS runs."""
+    """Times per scenario, the first PASS row for the subtitle, and the count of skipped non-PASS runs.
+
+    Exits if kill runs come from both file formats, since their kill_at means different things.
+    """
     times = {key: [] for key, _ in SCENARIOS}
     meta, skipped = None, 0
+    kill_formats = set()
     for path in paths:
         for r in warm_rows(path):
             if r["kill_at"] not in times:
@@ -66,8 +91,13 @@ def load_runs(paths):
             if r["ok"] != "PASS":
                 skipped += 1
                 continue
-            times[r["kill_at"]].append(float(r["time_s"]))
+            times[r["kill_at"]].append(run_seconds(r))
+            if r["kill_at"]:
+                kill_formats.add(has_new_columns(r))
             meta = meta or r
+    if len(kill_formats) > 1:
+        sys.exit("kill runs from old and new files cannot share a chart: kill_at is a share of "
+                 "the chunks in the old ones and of the job time in the new ones")
     return times, meta, skipped
 
 
@@ -109,7 +139,7 @@ def load_compare(pairs):
             if r["ok"] != "PASS":
                 skipped += 1
                 continue
-            times.append(float(r["time_s"]))
+            times.append(run_seconds(r))
             commits.add(r["commit"])
             setups.setdefault(setup(r), set()).add(label)
             meta = meta or r
@@ -129,8 +159,11 @@ def axis_step(value):
     return 100
 
 
-def render(columns, meta, skipped, title, scenario, compare):
-    """columns: (label, times, note) per bar; note is an extra muted line under the label."""
+def render(columns, meta, skipped, title, scenario, compare, kill_unit):
+    """columns: (label, times, note) per bar; note is an extra muted line under the label.
+
+    kill_unit: what the kill percentages are a share of, or None without kill runs.
+    """
     width, height = 820, 460
     left, right, top, bottom = 64, 24, 96, 64
     plot_w, plot_h = width - left - right, height - top - bottom
@@ -176,7 +209,8 @@ def render(columns, meta, skipped, title, scenario, compare):
                f'{chunk_mb(meta)} MiB chunks, '
                f'{scenario}{runs}</text>')
     out.append(f'<text x="{left}" y="76" font-size="13" class="muted">'
-               f'Bar: mean, whiskers: ± one standard deviation; the first run of each series is left out</text>')
+               f'Bar: mean, whiskers: ± one standard deviation; warm-up runs are left out'
+               f'{f"; kill at % of {kill_unit}" if kill_unit else ""}</text>')
 
     # Grid and y axis
     v = 0.0
@@ -243,15 +277,19 @@ def main():
         columns = [(label, times, f", commit {commit}") for label, times, commit in columns]
         title = "Processing time without a failure"
         scenario = ""
+        kill_unit = None
     else:
+        kill_unit = None
         times, meta, skipped = load_runs(args.files)
         columns = [(label, times[key], "") for key, label in SCENARIOS]
         title = "Processing time with a Worker failure (kill -9)"
         scenario = f"commit {meta['commit']}, " if meta else ""
+        if meta and any(times[key] for key, _ in SCENARIOS if key):
+            kill_unit = "mean failure-free job time" if has_new_columns(meta) else "chunks done"
     if meta is None:
         sys.exit("no PASS runs in the given files")
     with open(args.out, "w") as f:
-        f.write(render(columns, meta, skipped, title, scenario, bool(args.compare)))
+        f.write(render(columns, meta, skipped, title, scenario, bool(args.compare), kill_unit))
     for label, times, _ in columns:
         if times:
             print(f"{label}: n={len(times)} mean={statistics.mean(times):.3f} s")

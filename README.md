@@ -169,10 +169,12 @@ CI runs the test suites in the Release Docker image and in separate ASan/UBSan a
 
 ## Benchmarks
 
-`bench/kill_worker.py` runs the Docker Compose cluster on a telemetry dataset from `/data/logs` and compares the statistics with the reference program `tools/reference/ref.py`: `count`, `errors`, `sumScaled`, `minScaled` and `maxScaled` must be equal, `failedChunks` must be 0 and the sum must not overflow. Optionally it kills Workers with SIGKILL once a given fraction of chunks is done. Each run is PASS, FAIL (statistics differ from the reference, hung session or a master failure after the search started), INVALID (the kill did not test recovery) or ERROR (the cluster did not start), and is saved as one CSV row with its time in `bench/results/`.
+`bench/kill_worker.py` runs the Docker Compose cluster on a telemetry dataset from `/data/logs` and compares the statistics with the reference program `tools/reference/ref.py`: `count`, `errors`, `sumScaled`, `minScaled` and `maxScaled` must be equal, `failedChunks` must be 0 and the sum must not overflow. Optionally it kills Workers with SIGKILL at a given fraction of the mean failure-free session time. Each run is PASS, FAIL (statistics differ from the reference, hung session or a master failure after the search started), INVALID (the kill did not test recovery, or the system clock jumped) or ERROR (the cluster did not start), and is saved as one CSV row with its times in `bench/results/`.
+
+A series starts with warm-up runs (`--warmup N`, default 1), which fill the page cache and are marked `warmup=1`. Then, for each number of Workers, come the runs without a failure and after them the kill runs, because the kill moment and `overhead_ms` need the mean failure-free time.
 
 ```bash
-# Run without a failure, then kills at 25/50/75% of chunks
+# Run without a failure, then kills at 25/50/75% of its time
 python3 bench/kill_worker.py --dataset ch60.csv
 
 # Timing runs only, 5 times
@@ -182,11 +184,28 @@ python3 bench/kill_worker.py --dataset ch60.csv --kill-at --repeat 5
 python3 bench/kill_worker.py --dataset ch60.csv --workers 4 --worker-cpus 2 --kill-count 2 --kill-at 0.5
 ```
 
+The times are integers in milliseconds, with the names shared with the Flink results:
+
+| Column | Meaning |
+|---|---|
+| `job_ms` | Session time measured by the Master (`metrics.durationMs`) |
+| `wall_ms` | Time from the `POST` to `Done` seen by the script; a check of `job_ms` |
+| `overhead_ms` | How much longer the session took because of the failure: `job_ms` minus the mean failure-free `job_ms` |
+| `t_kill_ms` | Epoch time right before `docker kill` |
+| `kill_cmd_ms` | Duration of the `docker kill` command |
+| `detect_ms` | From the kill until the Master noticed the lost Worker |
+| `resume_ms` | From the kill until the first reclaimed task was sent again |
+| `recover_ms` | From the kill until the last reclaimed task was completed |
+| `reclaimed` | Number of reclaimed tasks |
+| `throughput_mib_s` | Data size divided by `job_ms`, only for runs without a failure |
+
+`detect_ms`, `resume_ms` and `recover_ms` include the time Docker needs to kill the container, so read them together with `kill_cmd_ms`. Files written before 2026-12-15 have `time_s` (client time in seconds) and `engine_ms` instead of `wall_ms` and `job_ms`, their `kill_at` is a fraction of the chunks, and their `reclaimed` counts lost Workers, not tasks.
+
 With `--worker-cpus`, the script sets the Worker thread count to the CPU limit rounded up; `--worker-threads N` sets another value. `--chunk-mb N` sets the chunk size (default 5 MiB). All three are saved in every CSV row (`chunk_mb` only in files written after the option was added; older files used fixed 5 MiB chunks). The script clears `LOGGRID_MASTER_HOST`, `LOGGRID_MASTER_PORT` and `LOGGRID_HTTP_PORT` before starting the cluster, so a value exported in the shell cannot change a run.
 
 Run it from the repository root. `--dataset` is a file, or a directory of `*.csv` files without subdirectories, under `/data/logs`. The reference is read from `--reference`, or from `<dataset>.ref.json` next to the data; if that file is missing, older than the data or in an old format, `ref.py` is run and its output saved there. On a fast machine without a CPU limit, a 600 MB dataset is analyzed in under a second, so a Worker often finishes its tasks before `docker kill` takes effect and the run is INVALID; use `--worker-cpus` or a larger dataset for kill runs. These runs measure one local machine; timings are for relative comparisons.
 
-`bench/plot_kill_worker.py` draws the mean session time ± standard deviation per scenario from one or more result CSV files (`python3 bench/plot_kill_worker.py out.svg results.csv ...`), leaving out the first run of each series. With `--compare "label=file.csv" ...` it draws one bar per file instead, from runs without a failure.
+`bench/plot_kill_worker.py` draws the mean session time ± standard deviation per scenario from one or more result CSV files (`python3 bench/plot_kill_worker.py out.svg results.csv ...`), leaving out the warm-up runs (in older files the first run of each series). It reads both CSV formats, but kill runs from an old and a new file cannot share a chart. With `--compare "label=file.csv" ...` it draws one bar per file instead, from runs without a failure.
 
 ### Results
 
@@ -295,7 +314,8 @@ The response also has a `metrics` object with the session timing recorded by the
 ```json
 "metrics": {
   "durationMs": 3090,
-  "throughputMiBps": 1606.8485511441068
+  "throughputMiBps": 1606.8485511441068,
+  "failures": []
 }
 ```
 
@@ -305,6 +325,22 @@ The session time of a whole benchmark series is in `bench/results/2026-12-08_eng
 |-------|-------------|
 | `durationMs` | Time in milliseconds from the moment `POST /api/search` reached the Master to the moment the Master counted the last chunk; `null` while the session runs. It includes waiting in the task queue: sessions share one first-in, first-out queue, so a session started while others still run waits for their chunks. It does not include HTTP or client polling |
 | `throughputMiBps` | Size of all chunks of the session divided by the session time, in MiB/s (1 MiB = 1024 × 1024 bytes); `null` while the session runs. It uses the full clock precision, not the rounded `durationMs`. Like `durationMs`, it includes waiting in the task queue, so it is the throughput of the whole session, not of the Workers alone. With a cold page cache it measures mostly the disk: the first session on the same file above took 19 302 ms (257 MiB/s) |
+| `failures` | One object per lost Worker that had tasks of this session in progress, in the order they were reported; empty without a failure |
+
+Example of one entry of `failures`, from a run with a Worker killed by `docker kill`:
+
+```json
+{ "detectedAtMs": 1797343037295, "reclaimedTasks": 2, "resumedAtMs": 1797343037305, "recoveredAtMs": 1797343037321 }
+```
+
+| `failures` field | Description |
+|-------|-------------|
+| `detectedAtMs` | Moment the Master started handling the disconnect |
+| `reclaimedTasks` | Number of tasks of this session taken back from the lost Worker |
+| `resumedAtMs` | Moment the first of them was sent to a Worker again; `null` until then |
+| `recoveredAtMs` | Moment the last of them was completed; `null` until then |
+
+The moments are epoch milliseconds from the system clock, so a client on the same machine can compare them with its own time, as `bench/kill_worker.py` does with the time of the kill. A task that loses several Workers counts in each of these failures, and completing it once completes it for all of them.
 
 A session without chunks (an empty directory or only empty files) is `Done` at once, but its `durationMs` and `throughputMiBps` stay `null` (see `KNOWN_ISSUES.md`). `metrics` is `null` when the Master has no record of the session start, which does not happen with the default `main.cpp`, where the metrics observer is always attached.
 

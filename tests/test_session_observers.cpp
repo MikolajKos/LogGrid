@@ -285,6 +285,64 @@ TEST(SessionMetricsObserverTest, ReturnedMetricsAreACopy) {
     EXPECT_TRUE(observer.GetMetrics(1)->finishedAt);
 }
 
+TEST(SessionMetricsObserverTest, ReclaimedTasksAddAFailure) {
+    const WallClock::time_point at{100ms};
+    SessionMetricsObserver observer;
+    observer.OnSessionStarted(1, kT0, kInputBytes);
+    observer.OnTasksReclaimed({.sessionId = 1, .failureId = 7, .taskCount = 2, .at = at});
+
+    const auto failures = observer.GetMetrics(1)->failures;
+    ASSERT_EQ(failures.size(), 1u);
+    EXPECT_EQ(failures[0].failureId, 7u);
+    EXPECT_EQ(failures[0].reclaimedTasks, 2u);
+    EXPECT_EQ(failures[0].detectedAt, at);
+    EXPECT_FALSE(failures[0].resumedAt);
+    EXPECT_FALSE(failures[0].recoveredAt);
+}
+
+TEST(SessionMetricsObserverTest, ResumedKeepsTheEarliestMoment) {
+    const WallClock::time_point t{};
+    SessionMetricsObserver observer;
+    observer.OnSessionStarted(1, kT0, kInputBytes);
+    observer.OnTasksReclaimed({.sessionId = 1, .failureId = 7, .taskCount = 3, .at = t});
+
+    // Events from different threads can come out of order
+    observer.OnTaskResumed({.sessionId = 1, .failureId = 7, .at = t + 20ms});
+    observer.OnTaskResumed({.sessionId = 1, .failureId = 7, .at = t + 10ms});
+    observer.OnTaskResumed({.sessionId = 1, .failureId = 7, .at = t + 30ms});
+
+    EXPECT_EQ(observer.GetMetrics(1)->failures[0].resumedAt, t + 10ms);
+}
+
+TEST(SessionMetricsObserverTest, RecoveredOnlyAfterTheLastTaskOfThatFailure) {
+    const WallClock::time_point t{};
+    SessionMetricsObserver observer;
+    observer.OnSessionStarted(1, kT0, kInputBytes);
+    observer.OnTasksReclaimed({.sessionId = 1, .failureId = 1, .taskCount = 2, .at = t});
+    observer.OnTasksReclaimed({.sessionId = 1, .failureId = 2, .taskCount = 1, .at = t});
+
+    observer.OnTaskRecovered({.sessionId = 1, .failureId = 1, .at = t + 10ms});
+    observer.OnTaskRecovered({.sessionId = 1, .failureId = 2, .at = t + 20ms});
+    auto failures = observer.GetMetrics(1)->failures;
+    EXPECT_FALSE(failures[0].recoveredAt);
+    EXPECT_EQ(failures[1].recoveredAt, t + 20ms);
+
+    observer.OnTaskRecovered({.sessionId = 1, .failureId = 1, .at = t + 30ms});
+    failures = observer.GetMetrics(1)->failures;
+    EXPECT_EQ(failures[0].recoveredAt, t + 30ms);
+    EXPECT_EQ(failures[0].reclaimedTasks, 2u);
+}
+
+TEST(SessionMetricsObserverTest, FailureEventsForUnknownSessionOrFailureThrow) {
+    SessionMetricsObserver observer;
+    EXPECT_THROW(observer.OnTasksReclaimed({.sessionId = 1}), std::invalid_argument);
+    EXPECT_THROW(observer.OnTaskResumed({.sessionId = 1}), std::invalid_argument);
+
+    observer.OnSessionStarted(1, kT0, kInputBytes);
+    EXPECT_THROW(observer.OnTaskResumed({.sessionId = 1, .failureId = 7}), std::invalid_argument);
+    EXPECT_THROW(observer.OnTaskRecovered({.sessionId = 1, .failureId = 7}), std::invalid_argument);
+}
+
 TEST(SessionMetricsObserverTest, ConcurrentWritersAndReadersSeeConsistentData) {
     // Writers record start and finish while readers poll, like the Master and the API.
     // Run under TSan (LOGGRID_SANITIZER) to check the locking.

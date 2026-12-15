@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -177,11 +178,18 @@ void MasterServer::AssignIdleWorkers() {
 }
 
 void MasterServer::AddPendingTasks(SearchSession&& session, const std::vector<LogSystem::TaskPayload>& newTasks) {
+    // New tasks have not been through any failure, so failureIds stays empty
+    std::vector<TrackedTask> trackedTasks;
+    trackedTasks.reserve(newTasks.size());
+    for (const auto& payload : newTasks)
+        trackedTasks.push_back({ .payload = payload });
+
     std::lock_guard<std::mutex> lock(m_stateMutex);
 
     session.chunks_total = newTasks.size();
     m_sessions[session.search_id] = std::move(session);
-    m_pendingTasks.insert(m_pendingTasks.end(), newTasks.begin(), newTasks.end());
+    m_pendingTasks.insert(m_pendingTasks.end(),
+        std::make_move_iterator(trackedTasks.begin()), std::make_move_iterator(trackedTasks.end()));
 }
 
 void MasterServer::EnqueueFileChunks(const std::filesystem::path& filepath, const uint64_t fileSize, LogSystem::TaskPayload baseTask, std::vector<LogSystem::TaskPayload>& outTasks) {
@@ -251,6 +259,11 @@ bool MasterServer::OnClientConnect(std::shared_ptr<olc::net::connection<LogSyste
 void MasterServer::OnClientDisconnect(std::shared_ptr<olc::net::connection<LogSystem::LogSearchMsg>> client) {
     uint32_t clientID = client->GetID();
 
+    const auto detectedAt = WallClock::now();
+    uint64_t failureId{0};
+    std::vector<TrackedTask> reclaimedTasks;
+    std::unordered_map<uint64_t, uint64_t> reclaimedBySession; // <sessionId, taskCount>
+
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         
@@ -258,12 +271,15 @@ void MasterServer::OnClientDisconnect(std::shared_ptr<olc::net::connection<LogSy
         m_workersFreeSlots.erase(clientID);
         m_idleWorkersIds.erase(clientID);
         
-        // Adding back task from disconnected client
+        // Take the tasks back from the disconnected client
         auto it = m_inFlightTasks.find(clientID);
         
         if (it != m_inFlightTasks.end()) {
-            for (const auto& task : it->second) {
-                m_pendingTasks.push_front(task.second);
+            failureId = ++m_nextFailureId;
+            for (auto& [taskId, task] : it->second) {
+                task.failureIds.push_back(failureId);
+                ++reclaimedBySession[task.payload.search_id];
+                reclaimedTasks.push_back(std::move(task));
             }
             
             // Erasing old client because new one will be woken up
@@ -272,53 +288,95 @@ void MasterServer::OnClientDisconnect(std::shared_ptr<olc::net::connection<LogSy
         }
     }
     
+    // Report the failure before the tasks return to the queue: from that moment another
+    // thread can send them, and observers must know the failure before its first resumed task
+    for (const auto& [sessionId, taskCount] : reclaimedBySession) {
+        const TasksReclaimedEvent event {
+            .sessionId = sessionId,
+            .failureId = failureId,
+            .taskCount = taskCount,
+            .at = detectedAt
+        };
+
+        m_sessionObservers.Notify([&event](ISessionObserver& obs) {
+            obs.OnTasksReclaimed(event);
+        });
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        for (auto& task : reclaimedTasks)
+            m_pendingTasks.push_front(std::move(task));
+    }
+    
     AssignIdleWorkers();
 }
 
 bool MasterServer::DispatchNextTask(std::shared_ptr<olc::net::connection<LogSystem::LogSearchMsg>> client) {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
+    // Filled only for a reclaimed task and reported after the lock is released
+    std::vector<uint64_t> resumedFailureIds;
+    uint64_t searchId{0};
+    WallClock::time_point sentAt{};
 
-    if (!m_workersFreeSlots.count(client->GetID()))
-        return false;
-    
-    auto idleWorkerIds_it = m_idleWorkersIds.find(client->GetID());
-    
-    if (!m_pendingTasks.empty()) {
-        LogSystem::TaskPayload task = m_pendingTasks.front();
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+
+        if (!m_workersFreeSlots.count(client->GetID()))
+            return false;
+
+        if (m_pendingTasks.empty()) {
+            // Avoid adding the Worker to the idle queue multiple times
+            if (m_idleWorkersIds.insert(client->GetID()).second) {
+                m_idleWorkers.push(client);
+                std::cout << "[MASTER] No tasks available. Worker ID: " << client->GetID() << " added to idle queue.\n";
+            }
+
+            return false;
+        }
+
+        TrackedTask tracked = std::move(m_pendingTasks.front());
         m_pendingTasks.pop_front();
 
         uint32_t clientID = client->GetID();
-        
-        // Register task with task id for worker
-        task.task_id = ++m_nextTaskId;
-        m_inFlightTasks[clientID][m_nextTaskId] = task;
 
-        m_workersFreeSlots[clientID]--;
-        
+        // Register task with task id for worker
+        tracked.payload.task_id = ++m_nextTaskId;
+
+        if (!tracked.failureIds.empty()) {
+            resumedFailureIds = tracked.failureIds;
+            searchId = tracked.payload.search_id;
+            sentAt = WallClock::now();
+        }
+
         // --- CREATING MESSAGE ---
         olc::net::message<LogSystem::LogSearchMsg> msg;
 
         msg.header.id = LogSystem::LogSearchMsg::Server_SearchTask;
 
         // Message body
-        msg << task;
+        msg << tracked.payload;
+
+        m_inFlightTasks[clientID][m_nextTaskId] = std::move(tracked);
+        m_workersFreeSlots[clientID]--;
 
         client->Send(msg);
 
         std::cout << "[MASTER] Dispatched task to Worker ID: " << clientID << "\n";
-
-        return true;
-    }
-    else if (idleWorkerIds_it == m_idleWorkersIds.end()) {
-        m_idleWorkers.push(client);
-        m_idleWorkersIds.insert(client->GetID());
-
-        std::cout << "[MASTER] No tasks available. Worker ID: " << client->GetID() << " added to idle queue.\n";
-        
-        return false; // <- To avoid adding worker to idle queue multiple times
     }
 
-    return false;
+    for (const uint64_t failureId : resumedFailureIds) {
+        const TaskResumedEvent event {
+            .sessionId = searchId,
+            .failureId = failureId,
+            .at = sentAt
+        };
+
+        m_sessionObservers.Notify([&event](ISessionObserver& obs) {
+            obs.OnTaskResumed(event);
+        });
+    }
+
+    return true;
 }
 
 void MasterServer::OnMessage(std::shared_ptr<olc::net::connection<LogSystem::LogSearchMsg>> client, 
@@ -359,13 +417,16 @@ void MasterServer::OnMessage(std::shared_ptr<olc::net::connection<LogSystem::Log
                 uint64_t taskId = batch.task_id;
                 
                 uint64_t authoritativeSearchId = 0;
+                std::vector<uint64_t> recoveredFailureIds; // empty for a task that was never reclaimed
                 bool taskExists = false;
                 
                 {
                     std::lock_guard<std::mutex> lock(m_stateMutex);
                     auto it = m_inFlightTasks.find(client->GetID());
                     if (it != m_inFlightTasks.end() && it->second.count(taskId)) {
-                        authoritativeSearchId = it->second[taskId].search_id;
+                        auto& tracked = it->second[taskId];
+                        authoritativeSearchId = tracked.payload.search_id;
+                        recoveredFailureIds = std::move(tracked.failureIds);
                         taskExists = true;
                         
                         it->second.erase(taskId);
@@ -391,6 +452,22 @@ void MasterServer::OnMessage(std::shared_ptr<olc::net::connection<LogSystem::Log
                     std::cout << "[MASTER] Aggregation error: " << e.what() << "\n";
                 }
                 
+                // Report before the chunk is counted, so a Done session has complete metrics
+                if (!recoveredFailureIds.empty()) {
+                    const auto recoveredAt = WallClock::now();
+                    for (const uint64_t failureId : recoveredFailureIds) {
+                        const TaskRecoveredEvent event {
+                            .sessionId = authoritativeSearchId,
+                            .failureId = failureId,
+                            .at = recoveredAt
+                        };
+
+                        m_sessionObservers.Notify([&event](ISessionObserver& obs) {
+                            obs.OnTaskRecovered(event);
+                        });
+                    }
+                }
+
                 // AggregateTaskResult throws only when the session does not exist; this block
                 // then skips the chunk too, so the stats and chunks_done stay consistent
                 bool searchComplete = false;

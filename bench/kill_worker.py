@@ -1,16 +1,33 @@
 """Benchmark and kill -9 check for LogGrid telemetry statistics.
 
 Runs the docker compose cluster (master + N workers), analyzes a telemetry
-dataset from /data/logs and, optionally, kills K workers with SIGKILL once a
-given fraction of chunks is done. Each run compares the statistics returned by
-the master with the reference program (tools/reference/ref.py): count, errors,
-sumScaled, minScaled and maxScaled must be equal, failedChunks must be 0 and
-the sum must not overflow. Each run's time is recorded, so runs without a kill
-also serve as throughput measurements.
+dataset from /data/logs and, optionally, kills K workers with SIGKILL at a given
+fraction of the mean failure-free job time. Each run compares the statistics
+returned by the master with the reference program (tools/reference/ref.py):
+count, errors, sumScaled, minScaled and maxScaled must be equal, failedChunks
+must be 0 and the sum must not overflow.
+
+Order of one series: warm-up runs (they fill the page cache and are left out of
+the mean), then per number of workers --repeat runs without a failure, then
+--repeat runs for every kill point. The kill runs come last because both the kill
+moment and overhead_ms need the mean failure-free job_ms.
+
+Times, as defined together with the Flink side in issue #63 (integers, ms):
+    job_ms       session time measured by the master (metrics.durationMs)
+    wall_ms      POST to Done seen by this script; a sanity check of job_ms
+    overhead_ms  job_ms of a kill run minus the mean failure-free job_ms
+    t_kill_ms    epoch time right before `docker kill`
+    kill_cmd_ms  duration of the `docker kill` command itself
+    detect_ms    t_kill_ms until the master detected the first lost worker
+    resume_ms    t_kill_ms until the first reclaimed task was sent again
+    recover_ms   t_kill_ms until the last reclaimed task was completed
+detect_ms, resume_ms and recover_ms include the time Docker needs to deliver the
+signal, so read them together with kill_cmd_ms.
 
 Verdicts: PASS, FAIL (statistics differ from the reference, hung session or the
-master failed after the search started), INVALID (the kill did not test
-recovery) and ERROR (the cluster could not be started, so the run tested nothing).
+master failed after the search started), INVALID (the kill did not test recovery
+or the system clock jumped) and ERROR (the cluster could not be started, so the
+run tested nothing).
 
 Usage (from the repository root):
     python3 bench/kill_worker.py --dataset ch60.csv                  # baseline + kills at 25/50/75%
@@ -18,6 +35,7 @@ Usage (from the repository root):
     python3 bench/kill_worker.py --dataset ch60.csv --workers 2 4 --kill-count 1 --worker-cpus 2
     python3 bench/kill_worker.py --dataset ch60.csv --reference ch60.ref.json
     python3 bench/kill_worker.py --dataset ch60.csv --kill-at --chunk-mb 16   # 16 MiB chunks
+    python3 bench/kill_worker.py --dataset ch60.csv --no-baseline --baseline-job-ms 1403
 
 The reference is read from --reference, or from <dataset>.ref.json next to the
 data. If that file is missing or older than the data, ref.py is run and its
@@ -33,6 +51,7 @@ import datetime
 import json
 import math
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -54,6 +73,11 @@ COMPARED_FIELDS = [
     ("min_scaled", "minScaled"),
     ("max_scaled", "maxScaled"),
 ]
+
+
+# The failure times subtract the master's system clock from ours. If the system clock
+# moves against the monotonic clock by more than this during a kill run, they are wrong
+MAX_CLOCK_DRIFT_MS = 5
 
 
 class SessionHung(Exception):
@@ -242,26 +266,34 @@ def wait_for_workers(count, timeout_s):
     raise ClusterNotReady(f"Not all {count} workers connected")
 
 
-def count_reclaimed(expected, timeout_s=3):
-    """Number of 'Reclaimed task' lines in the master log, waiting up to timeout_s for `expected`."""
-    deadline = time.monotonic() + timeout_s
-    while True:
-        found = run(["docker", "compose", "logs", "master-node"]).count("Reclaimed task")
-        if found >= expected or time.monotonic() >= deadline:
-            return found
-        time.sleep(0.2)
-
-
 def worker_containers():
     """Names of the running worker containers, sorted (loggrid-worker-1, -2, ...)."""
     out = run(["docker", "compose", "ps", "--format", "{{.Name}}", "worker"])
     return sorted(out.split(), key=lambda name: int(name.rsplit("-", 1)[1]))
 
 
-def run_scenario(dataset, kill_at, reference, timeout_s, build, workers, kill_count):
+def failure_times(failures, t_kill_ms):
+    """detect_ms, resume_ms, recover_ms and reclaimed from the status API's "failures" list.
+
+    With several killed workers: the first detection, the first resumed task and the
+    last recovered task. A moment the master did not report gives None.
+    """
+    def since_kill(key, pick):
+        moments = [f[key] for f in failures]
+        return None if not moments or None in moments else pick(moments) - t_kill_ms
+
+    return {
+        "detect_ms": since_kill("detectedAtMs", min),
+        "resume_ms": since_kill("resumedAtMs", min),
+        "recover_ms": since_kill("recoveredAtMs", max),
+        "reclaimed": sum(f["reclaimedTasks"] for f in failures),
+    }
+
+
+def run_scenario(dataset, kill_at, baseline_job_ms, reference, timeout_s, build, workers, kill_count):
     """Runs one analysis on a fresh cluster.
 
-    kill_at: fraction of chunks done (0..1) at which `kill_count` workers get
+    kill_at: fraction of baseline_job_ms (0..1) after which `kill_count` workers get
              SIGKILL, or None for a run without a failure.
     """
     result = {"kill_at": kill_at, "ref_count": reference["count"], "killed_at_chunk": None,
@@ -273,34 +305,40 @@ def run_scenario(dataset, kill_at, reference, timeout_s, build, workers, kill_co
             + (["--build"] if build else []))
         wait_for_master(f"{MASTER}/api/status/0", 30)
         wait_for_workers(workers, 30)
+        # Chosen before the search, so that `docker compose ps` does not delay the kill
+        victims = worker_containers()[:kill_count] if kill_at is not None else []
 
         start = time.monotonic()
         search_id = post_json(f"{MASTER}/api/search", {"path": dataset})["searchId"]
         started = True
 
+        kill_mono = None
         if kill_at is not None:
-            deadline = start + timeout_s
-            while time.monotonic() < deadline:
-                status = get_status(f"{MASTER}/api/status/{search_id}")
-                if status is None:
-                    continue        # slow reply, poll again
-                done, total = status["chunksDone"], status["chunksTotal"]
-                if status["state"] == "Done":
-                    break  # finished before the kill point: the run is not valid
-                if total and done >= kill_at * total:
-                    victims = worker_containers()[:kill_count]
-                    run(["docker", "kill"] + victims)  # SIGKILL by default
-                    result["killed_at_chunk"] = f"{done}/{total}"
-                    break
-                time.sleep(0.05)
+            time.sleep(max(0.0, start + kill_at * baseline_job_ms / 1000 - time.monotonic()))
+            status = get_status(f"{MASTER}/api/status/{search_id}")
+            # A session already Done is not killed: the run tests nothing and is INVALID
+            if status is None or status["state"] != "Done":
+                result["killed_at_chunk"] = (f"{status['chunksDone']}/{status['chunksTotal']}"
+                                             if status else "?")
+                kill_wall, kill_mono = time.time(), time.monotonic()
+                run(["docker", "kill"] + victims)  # SIGKILL by default
+                result["t_kill_ms"] = int(kill_wall * 1000)
+                result["kill_cmd_ms"] = round((time.monotonic() - kill_mono) * 1000)
 
         remaining = timeout_s - (time.monotonic() - start)
         status = wait_for_done(search_id, f"{MASTER}/api/status", remaining)
-        result["time_s"] = time.monotonic() - start
+        result["wall_ms"] = round((time.monotonic() - start) * 1000)
         result["chunks"] = f"{status['chunksDone']}/{status['chunksTotal']}"
-        # Session time measured by the master, without HTTP and polling; None if the
-        # master does not report metrics
-        result["engine_ms"] = (status.get("metrics") or {}).get("durationMs")
+
+        metrics = status["metrics"]
+        result["job_ms"] = metrics["durationMs"]
+        result["failures"] = len(metrics["failures"])
+        if kill_mono is not None:
+            result["clock_drift_ms"] = round(
+                ((time.time() - kill_wall) - (time.monotonic() - kill_mono)) * 1000, 1)
+            result.update(failure_times(metrics["failures"], result["t_kill_ms"]))
+            if result["job_ms"] is not None:
+                result["overhead_ms"] = round(result["job_ms"] - baseline_job_ms)
 
         stats = status["stats"]
         result["count"] = stats["count"]
@@ -308,10 +346,6 @@ def run_scenario(dataset, kill_at, reference, timeout_s, build, workers, kill_co
         result["failed_chunks"] = stats["failedChunks"]
         result["overflow"] = stats["overflow"]
         result["mismatch"] = compare_stats(stats, reference)
-
-        # The master logs this once per lost worker that had tasks in flight. Docker may
-        # show the line a moment after the session is Done, so read the logs a few times
-        result["reclaimed"] = count_reclaimed(expected=result["kill_count"])
 
     except ClusterNotReady as e:
         result["error"] = f"setup: {e}"
@@ -344,12 +378,19 @@ def verdict(r):
         return "FAIL (sum overflow)"
     if r["mismatch"]:
         return f"FAIL (differs from reference: {', '.join(r['mismatch'])})"
-    if r["kill_at"] is not None and r["killed_at_chunk"] is None:
+    if r["job_ms"] is None:
+        return "FAIL (the master reported no session time)"
+    if r["kill_at"] is None:
+        return "PASS"
+    if r["killed_at_chunk"] is None:
         return "INVALID (finished before kill)"
-    if r["kill_at"] is not None and r["reclaimed"] < r["kill_count"]:
-        # The master logs one line per lost worker that had tasks in flight
-        return (f"INVALID (only {r['reclaimed']} of {r['kill_count']} "
-                "killed workers had tasks)")
+    if r["failures"] < r["kill_count"]:
+        # The master records a failure only for a lost worker that had tasks in progress
+        return f"INVALID (only {r['failures']} of {r['kill_count']} killed workers had tasks)"
+    if r["recover_ms"] is None:
+        return "FAIL (session Done, but the master did not report the recovery)"
+    if abs(r["clock_drift_ms"]) > MAX_CLOCK_DRIFT_MS or r["detect_ms"] < 0:
+        return f"INVALID (system clock moved by {r['clock_drift_ms']} ms during the run)"
     return "PASS"
 
 
@@ -359,25 +400,32 @@ def verdict(r):
 
 def markdown_table(results):
     lines = [
-        "| Workery | Zabite | Moment zabicia | Chunki przy zabiciu | Wykryte awarie | Wartości (ref) | Wartości | Czas sesji [s] | Czas silnika [s] | Wynik |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Workery | Zabite | Moment zabicia | Chunki przy zabiciu | job_ms | wall_ms | overhead_ms "
+        "| kill_cmd_ms | detect_ms | resume_ms | recover_ms | Odzyskane zadania | Wynik |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
+
+    def cell(r, key):
+        return "-" if r.get(key) is None else r[key]
+
     for r in results:
-        kill = "brak" if r["kill_at"] is None else f"po {r['kill_at']:.0%} chunków"
-        time_s = f"{r['time_s']:.2f}" if "time_s" in r else "-"
-        engine_s = f"{r['engine_ms'] / 1000:.2f}" if r.get("engine_ms") is not None else "-"
-        lines.append(
-            f"| {r['workers']} | {r['kill_count']} | {kill} | {r['killed_at_chunk'] or '-'} "
-            f"| {r.get('reclaimed', '-')} "
-            f"| {r['ref_count']} | {r.get('count', '-')} | {time_s} | {engine_s} | {r['ok']} |"
-        )
+        kill = ("rozgrzewka" if r["warmup"] else "brak" if r["kill_at"] is None
+                else f"po {r['kill_at']:.0%} czasu")
+        values = " | ".join(str(cell(r, key)) for key in (
+            "killed_at_chunk", "job_ms", "wall_ms", "overhead_ms", "kill_cmd_ms", "detect_ms",
+            "resume_ms", "recover_ms", "reclaimed"))
+        lines.append(f"| {r['workers']} | {r['kill_count']} | {kill} | {values} | {r['ok']} |")
     return "\n".join(lines)
 
 
 CSV_FIELDS = [
+    # Shared with the Flink results (issue #63)
+    "system", "run", "warmup", "job_ms", "wall_ms", "t_kill_ms", "kill_cmd_ms", "detect_ms",
+    "resume_ms", "recover_ms", "reclaimed", "throughput_mib_s", "overhead_ms",
+    # LogGrid configuration and checks
     "timestamp", "commit", "dataset", "files", "size_mb", "workers", "worker_cpus",
-    "worker_threads", "chunk_mb", "kill_count", "kill_at", "killed_at_chunk", "reclaimed",
-    "ref_count", "count", "errors", "failed_chunks", "chunks", "time_s", "engine_ms", "ok", "error",
+    "worker_threads", "chunk_mb", "kill_count", "kill_at", "killed_at_chunk", "failures",
+    "clock_drift_ms", "ref_count", "count", "errors", "failed_chunks", "chunks", "ok", "error",
 ]
 
 
@@ -422,10 +470,16 @@ def main():
     parser.add_argument("--reference",
                         help="precomputed ref.py JSON; default: <dataset>.ref.json, computed if missing")
     parser.add_argument("--kill-at", type=float, nargs="*", default=[0.25, 0.5, 0.75],
-                        help="fractions of chunks done at which --kill-count workers are killed; "
-                             "empty for timing runs without a kill")
+                        help="fractions of the mean failure-free job_ms at which --kill-count "
+                             "workers are killed; empty for timing runs without a kill")
     parser.add_argument("--no-baseline", action="store_true",
-                        help="skip the run without a failure")
+                        help="skip the runs without a failure; needs --baseline-job-ms")
+    parser.add_argument("--baseline-job-ms", type=float,
+                        help="mean failure-free job_ms from an earlier series with the same "
+                             "settings, used with --no-baseline")
+    parser.add_argument("--warmup", type=int, default=1,
+                        help="runs without a failure before the series, left out of the mean "
+                             "(default: 1)")
     parser.add_argument("--workers", type=int, nargs="+", default=[2],
                         help="numbers of workers to test, e.g. --workers 1 2 4 (default: 2)")
     parser.add_argument("--kill-count", type=int, default=1,
@@ -447,6 +501,17 @@ def main():
     too_small = [w for w in args.workers if w <= args.kill_count]
     if args.kill_at and too_small:
         parser.error(f"--kill-count {args.kill_count} needs more workers than {too_small}")
+
+    if args.no_baseline and not args.kill_at:
+        parser.error("--no-baseline with an empty --kill-at leaves nothing to run")
+    if args.no_baseline != (args.baseline_job_ms is not None):
+        parser.error("--no-baseline and --baseline-job-ms must be used together")
+    if args.no_baseline and (args.baseline_job_ms <= 0 or len(args.workers) > 1):
+        parser.error("--baseline-job-ms must be positive and fits only one number of --workers")
+    if any(not 0 <= k < 1 for k in args.kill_at):
+        parser.error("--kill-at fractions must be from 0 to below 1")
+    if args.repeat < 1 or args.warmup < 0:
+        parser.error("--repeat must be at least 1 and --warmup at least 0")
 
     # Auto mode in the worker does not see the CPU limit, so match the threads to it
     if args.worker_threads is None:
@@ -475,6 +540,7 @@ def main():
 
     # Same for every run in the series; stored in each CSV row so the file describes itself
     context = {
+        "system": "loggrid",
         "commit": run(["git", "rev-parse", "--short", "HEAD"]).strip(),
         "dataset": args.dataset,
         "files": len(dataset_files(args.dataset)),
@@ -488,29 +554,52 @@ def main():
                             f"kill_worker_{datetime.datetime.now():%Y%m%d-%H%M%S}.csv")
     print(f"Results: {csv_path}")
 
-    scenarios = ([] if args.no_baseline else [None]) + args.kill_at
-    if not scenarios:
-        parser.error("--no-baseline with an empty --kill-at leaves nothing to run")
+    size_mib = dataset_size_mb(args.dataset)
     results = []
-    build = True
-    for _ in range(args.repeat):
-        for workers, kill_at in [(w, k) for w in args.workers for k in scenarios]:
-            r = run_scenario(args.dataset, kill_at, reference, args.timeout, build,
-                             workers, args.kill_count)
-            build = False  # images do not change between runs
-            print(r)
-            results.append(r)
-            append_csv(csv_path, {
-                **context,
-                **r,
-                "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
-                "time_s": round(r["time_s"], 3) if "time_s" in r else None,
-            })
+
+    def measure(workers, kill_at=None, baseline_job_ms=None, warmup=False):
+        r = run_scenario(args.dataset, kill_at, baseline_job_ms, reference, args.timeout,
+                         build=not results,  # images do not change between runs
+                         workers=workers, kill_count=args.kill_count)
+        r["run"] = len(results) + 1
+        r["warmup"] = int(warmup)
+        if kill_at is None and r.get("job_ms"):
+            r["throughput_mib_s"] = round(size_mib / (r["job_ms"] / 1000), 1)
+        print(r)
+        results.append(r)
+        append_csv(csv_path, {
+            **context,
+            **r,
+            "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        })
+        return r
+
+    for _ in range(args.warmup):
+        measure(args.workers[0], warmup=True)
+
+    no_baseline_for = []
+    for workers in args.workers:
+        baseline_job_ms = args.baseline_job_ms
+        if not args.no_baseline:
+            runs = [measure(workers) for _ in range(args.repeat)]
+            valid = [r["job_ms"] for r in runs if r["ok"] == "PASS"]
+            if not valid:
+                no_baseline_for.append(workers)
+                continue            # without a mean there is no kill moment
+            baseline_job_ms = statistics.mean(valid)
+            print(f"Mean failure-free job_ms with {workers} workers: {baseline_job_ms:.0f}")
+
+        for _ in range(args.repeat):
+            for kill_at in args.kill_at:
+                measure(workers, kill_at, baseline_job_ms)
 
     print()
     print(markdown_table(results))
     print()
     print(environment(context, results))
+
+    if no_baseline_for:
+        print(f"No valid run without a failure for workers {no_baseline_for}, kill runs skipped")
 
     if any(r["ok"].startswith(("FAIL", "ERROR")) for r in results):
         raise SystemExit(1)
