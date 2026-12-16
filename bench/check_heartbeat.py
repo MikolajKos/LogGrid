@@ -5,17 +5,18 @@ import tempfile
 from pathlib import Path
 
 from kill_taskmanager import Cluster, run
+from heartbeat_study import RESTART_DELAY_S
 
 
 def inspect_cluster(profile, probe):
     # No job runs. Use the temporary probe directory as the read-only mount.
-    cluster = Cluster(probe, 2, "fixed-delay", heartbeat=profile)
+    cluster = Cluster(probe, 2, "fixed-delay", heartbeat=profile, restart_delay=RESTART_DELAY_S)
     try:
         cluster.start()
         version = cluster.get("/overview")["flink-version"]
         rest = {pair["key"]: pair["value"] for pair in cluster.get("/jobmanager/config")}
         expected = {"jobmanager.execution.failover-strategy": "region", "restart-strategy.type": "fixed-delay",
-                    "restart-strategy.fixed-delay.attempts": "3", "restart-strategy.fixed-delay.delay": "2s",
+                    "restart-strategy.fixed-delay.attempts": "3", "restart-strategy.fixed-delay.delay": f"{RESTART_DELAY_S}s",
                     "taskmanager.load-balance.mode": "SLOTS"}
         if profile == "short":
             expected.update({"heartbeat.interval": "1000ms", "heartbeat.timeout": "8000ms"})

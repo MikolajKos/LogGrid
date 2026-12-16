@@ -15,6 +15,8 @@ import kill_worker as loggrid
 
 VARIANTS = ("loggrid", "default", "short")
 THRESHOLDS = (0.25, 0.5, 0.75)
+# Same Flink restart policy and in-cluster JVM warm-up as kill_taskmanager.py (#61).
+RESTART_DELAY_S = 0
 
 
 def schedule(repeat):
@@ -86,6 +88,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     args.workers, args.parallelism, args.timeout = 2, 4, 240
     args.restart, args.failover = "fixed-delay", "region"
+    args.restart_delay, args.cold = RESTART_DELAY_S, False
     os.environ.update(COMPOSE_FILE=str(Path(__file__).resolve().with_name("heartbeat.compose.yml")),
                       COMPOSE_PROJECT_NAME="loggrid62-" + uuid.uuid4().hex[:12],
                       STUDY_INPUT=str(args.dataset.parent), STUDY_IMAGES=args.images)
