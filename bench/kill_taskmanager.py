@@ -311,6 +311,14 @@ def recovery_metrics(history, before, after, kill_ms):
                 resume_ms=resume - kill_ms, recover_ms=recover - kill_ms)
 
 
+def complete_readers(tasks, parallelism):
+    """Require one assigned reader per index, regardless of REST response order."""
+    return (len(tasks) == parallelism
+            and all(t.get("taskmanager-id") and type(t.get("subtask")) is int
+                    and type(t.get("attempt")) is int and t["attempt"] >= 0 for t in tasks)
+            and {t["subtask"] for t in tasks} == set(range(parallelism)))
+
+
 def finish_job(cluster, path, job, lost, threshold_ms):
     """Validate final REST timings, reader placement and any expected retries."""
     if job["state"] != "FINISHED":
@@ -325,6 +333,8 @@ def finish_job(cluster, path, job, lost, threshold_ms):
         row["clock_drift_ms"] = round(((time.time() - cluster.kill_wall)
                                        - (time.monotonic() - cluster.kill_mono)) * 1000, 1)
     final = source_tasks(cluster, path, job)
+    if not complete_readers(final, cluster.parallelism) or any(t.get("status") != "FINISHED" for t in final):
+        return "INVALID (incomplete final source readers)"
     if not lost:
         cluster.placement = dict(Counter(t["taskmanager-id"] for t in final))
     if not cluster.placement or sorted(cluster.placement.values()) != [
@@ -353,24 +363,28 @@ def finish_job(cluster, path, job, lost, threshold_ms):
 
 def poll_readers(cluster, path, job, threshold_ms):
     """Track placement and return the active readers lost in a confirmed kill."""
-    lost = []
     due = threshold_ms is not None and job["duration"] >= threshold_ms
     if threshold_ms is not None and not due:
         cluster.progress()
-    if due or not cluster.placement:
-        tasks = source_tasks(cluster, path, job)
-        if len(tasks) == cluster.parallelism and all(t.get("taskmanager-id") for t in tasks):
-            cluster.placement = dict(Counter(t["taskmanager-id"] for t in tasks))
-        active = [t for t in tasks if t["status"] == "RUNNING" and t.get("taskmanager-id")]
-        if due and active and cluster.placement and cluster.get(path)["state"] == "RUNNING":
-            target = active[0]
-            victim = cluster.kill(target)
-            if victim:
-                cluster.observations.update(target_ms=threshold_ms, observed_ms=job["duration"])
-                lost = [t for t in active if t["taskmanager-id"] == target["taskmanager-id"]]
-                print(f"  killed {victim} at REST {job['duration']} ms "
-                      f"(target {threshold_ms:.1f} ms), splits {cluster.killed_at}", flush=True)
-    return lost
+    if not due and cluster.placement:
+        return []
+
+    tasks = source_tasks(cluster, path, job)
+    if not complete_readers(tasks, cluster.parallelism):
+        return []
+    cluster.placement = dict(Counter(t["taskmanager-id"] for t in tasks))
+    active = [t for t in tasks if t.get("status") == "RUNNING"]
+    if not due or not active or cluster.get(path)["state"] != "RUNNING":
+        return []
+
+    target = active[0]
+    victim = cluster.kill(target)
+    if not victim:
+        return []
+    cluster.observations.update(target_ms=threshold_ms, observed_ms=job["duration"])
+    print(f"  killed {victim} at REST {job['duration']} ms "
+          f"(target {threshold_ms:.1f} ms), splits {cluster.killed_at}", flush=True)
+    return [t for t in active if t["taskmanager-id"] == target["taskmanager-id"]]
 
 
 def monitor(cluster, client, threshold_ms, timeout):
