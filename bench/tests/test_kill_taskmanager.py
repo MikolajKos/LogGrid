@@ -239,6 +239,45 @@ class MonitorTest(unittest.TestCase):
         result, _ = bench.monitor(cluster, Mock(), None, 2)
         self.assertIn("placement", result)
 
+    def fault_cluster(self, failover="region"):
+        cluster = bench.Cluster(Path(__file__), 2, "fixed-delay", failover=failover)
+        cluster.placement = {"A": 2, "B": 2}
+        cluster.kill_wall = time.time()
+        cluster.kill_mono = time.monotonic()
+        cluster.timing["t_kill_ms"] = 108
+        return cluster
+
+    def finish_fault(self, final, failover="region"):
+        cluster = self.fault_cluster(failover)
+        cluster.get = Mock(side_effect=[
+            {"subtasks": final},
+            {"exceptionHistory": {"entries": [{"taskManagerId": "A", "timestamp": 110}]}},
+        ])
+        lost = [dict(task(), subtask=i, **{"taskmanager-id": "A"}) for i in range(2)]
+        return bench.finish_job(cluster, "/jobs/test", self.finished, lost, 5)
+
+    @staticmethod
+    def final_readers(attempts=(1, 1, 0, 0)):
+        return [dict(task("FINISHED", attempt), subtask=i, **{
+            "taskmanager-id": "B", "end-time": 128, "status-duration": {"RUNNING": 6}
+        }) for i, attempt in enumerate(attempts)]
+
+    def test_fault_needs_all_finished_readers_even_on_surviving_worker(self):
+        final = self.final_readers()
+        self.assertEqual(self.finish_fault(final[::-1]), "PASS")
+        for invalid in [final[:2], final[:3] + [final[2]], final + [final[3]],
+                        final[:3] + [dict(final[3], subtask=4)],
+                        final[:3] + [dict(final[3], status="RUNNING")]]:
+            with self.subTest(readers=invalid):
+                self.assertTrue(self.finish_fault(invalid).startswith("INVALID"))
+
+    def test_partial_snapshot_cannot_reuse_old_placement_to_kill(self):
+        cluster = self.fault_cluster()
+        cluster.get = Mock(side_effect=[{"subtasks": [task()]}, self.running])
+        cluster.kill = Mock(return_value="worker")
+        self.assertEqual(bench.poll_readers(cluster, "/jobs/test", self.running, 5), [])
+        cluster.kill.assert_not_called()
+
     def test_one_worker_loses_two_subtasks(self):
         """Use the first matching detection and last recovery, ignoring unrelated errors."""
         before = [task(), dict(task(), subtask=1)]
