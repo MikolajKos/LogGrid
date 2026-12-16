@@ -1,5 +1,6 @@
 """Test benchmark decisions with simulated Flink responses and real CSV files."""
 
+import csv
 import json
 import sys
 import tempfile
@@ -10,7 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kill_taskmanager as bench
 from kill_worker import CSV_FIELDS, append_csv
-from plot_kill_worker import load_runs
+from plot_kill_worker import load_compare, load_runs
 
 REF = {"count": 2, "errors": 1, "scale": 10**10, "sum_scaled": 3,
        "min_scaled": 1, "max_scaled": 2}
@@ -189,6 +190,31 @@ class MonitorTest(unittest.TestCase):
 
 class CsvCompatibilityTest(unittest.TestCase):
     """Check that the existing LogGrid plotter can consume Flink benchmark rows."""
+    def test_default_series_and_cpu_compatibility(self):
+        """The plotter must retain a baseline and accept equivalent CPU limits only."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir, "flink.csv")
+            argv = ["bench", "--dataset", __file__, "--jar", __file__, "--csv", str(path)]
+            with patch.object(sys, "argv", argv), patch.object(bench, "run", side_effect=[
+                    json.dumps(REF), "test"]), patch.object(bench, "scenario", return_value={
+                    "ok": "PASS", "time_s": 1}) as scenario, patch("builtins.print"):
+                bench.main()
+            self.assertEqual(scenario.call_count, 8)
+            with path.open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(rows[0]["worker_cpus"], "2.0")
+            for cpu in ("2", "3"):
+                other = Path(temp_dir, cpu + ".csv")
+                for row in rows[:2]:
+                    append_csv(other, dict(row, worker_cpus=cpu))
+                pairs = [f"Flink={path}", f"LogGrid={other}"]
+                if cpu == "2":
+                    columns, _, _ = load_compare(pairs)
+                    self.assertTrue(all(values for _, values, _ in columns))
+                else:
+                    with self.assertRaises(SystemExit):
+                        load_compare(pairs)
+
     def test_same_header_and_plotter_reads_baseline_and_fault(self):
         """Write an example series and read it back through the plotter.
 
