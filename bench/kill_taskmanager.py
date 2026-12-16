@@ -119,6 +119,7 @@ class Cluster:
         the same source parallelism without increasing their CPU quotas.
         """
         self.workers = workers
+        self.failover = failover
         self.parallelism = parallelism or workers * 2
         self.slots = max(2, math.ceil(self.parallelism / max(workers - 1, 1)))
         self.timing = {}
@@ -278,8 +279,8 @@ def source_tasks(cluster, path, job):
     return []
 
 
-def recovery_metrics(history, before, after, kill_ms):
-    """Measure the first detection and the recovery of all readers lost on one worker.
+def recovery_metrics(history, before, after, kill_ms, *, failover="region"):
+    """Measure the first detection and recovery of every reader expected to restart.
 
     A single failure can create several exception entries. Match the TaskManager identity
     and use the earliest event after the signal. Flink's start-time includes deployment,
@@ -291,15 +292,20 @@ def recovery_metrics(history, before, after, kill_ms):
     detected = [event["timestamp"] for event in events
                 if event["timestamp"] >= kill_ms and
                 (event.get("taskManagerId") == victim or victim in event.get("stacktrace", ""))]
-    attempts = {t["subtask"]: t["attempt"] for t in before}
-    retries = [t for t in after if t["subtask"] in attempts]
-    if not detected or len(attempts) != len(before):
+    lost = {t["subtask"] for t in before}
+    if not detected or len(lost) != len(before) or any(t["attempt"] != 0 for t in before):
         return None
-    if Counter(t["subtask"] for t in retries) != Counter(attempts.keys()):
+
+    # A full failover also restarts readers on surviving workers. In region mode
+    # those readers must stay on their original attempt for this independent source.
+    final_ids = {t["subtask"] for t in after}
+    if len(final_ids) != len(after) or not lost <= final_ids:
         return None
-    if any(t["status"] != "FINISHED" or t["attempt"] != attempts[t["subtask"]] + 1
-           for t in retries):
+    expected = final_ids if failover == "full" else lost
+    if any(t["status"] != "FINISHED" or t["attempt"] != int(t["subtask"] in expected)
+           for t in after):
         return None
+    retries = [t for t in after if t["subtask"] in expected]
     running = [t["status-duration"]["RUNNING"] for t in retries]
     if min(running) < 0:
         return None
@@ -348,7 +354,7 @@ def finish_job(cluster, path, job, lost, threshold_ms):
             attempts=[(t["subtask"], t["attempt"]) for t in final],
             exceptions=[(e["timestamp"], e.get("taskManagerId"), e.get("exceptionName"))
                         for e in history["exceptionHistory"]["entries"]])
-        metrics = recovery_metrics(history, lost, final, row["t_kill_ms"])
+        metrics = recovery_metrics(history, lost, final, row["t_kill_ms"], failover=cluster.failover)
         if not metrics:
             return "INVALID (missing or ambiguous failure and retry evidence)"
         row.update(metrics)
@@ -374,7 +380,9 @@ def poll_readers(cluster, path, job, threshold_ms):
         return []
     cluster.placement = dict(Counter(t["taskmanager-id"] for t in tasks))
     active = [t for t in tasks if t.get("status") == "RUNNING"]
-    if not due or not active or cluster.get(path)["state"] != "RUNNING":
+    if not due or not active or any(t["attempt"] != 0 for t in tasks):
+        return []
+    if cluster.get(path)["state"] != "RUNNING":
         return []
 
     target = active[0]

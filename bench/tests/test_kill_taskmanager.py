@@ -171,7 +171,7 @@ class MonitorTest(unittest.TestCase):
 
     def simulate(self, timeline, threshold, ending_attempt=1):
         """Advance the timeline only for job requests, preserving the current vertex state."""
-        cluster = Mock(observations={}, submitted=time.monotonic(), parallelism=1, workers=1, placement={}, timing={}, killed_at="3/10")
+        cluster = Mock(observations={}, submitted=time.monotonic(), parallelism=1, workers=1, failover="region", placement={}, timing={}, killed_at="3/10")
         cluster.kill_wall = time.time()
         cluster.kill_mono = time.monotonic()
         phases = iter(timeline)
@@ -278,6 +278,38 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(bench.poll_readers(cluster, "/jobs/test", self.running, 5), [])
         cluster.kill.assert_not_called()
 
+    def test_no_kill_after_a_spontaneous_retry(self):
+        for index in (0, 3):
+            with self.subTest(index=index):
+                cluster = self.fault_cluster()
+                tasks = [dict(task(attempt=int(i == index)), subtask=i,
+                              **{"taskmanager-id": "A" if i < 2 else "B"}) for i in range(4)]
+                cluster.get = Mock(side_effect=[{"subtasks": tasks}, self.running])
+                cluster.kill = Mock(return_value="worker")
+                self.assertEqual(bench.poll_readers(cluster, "/jobs/test", self.running, 5), [])
+                cluster.kill.assert_not_called()
+
+    def test_region_rejects_retries_outside_the_lost_readers(self):
+        for attempts in [(1, 1, 1, 0), (1, 1, 2, 0), (2, 1, 0, 0)]:
+            with self.subTest(attempts=attempts):
+                self.assertTrue(self.finish_fault(self.final_readers(attempts)).startswith("INVALID"))
+
+    def test_full_failover_requires_one_retry_per_reader(self):
+        self.assertEqual(self.finish_fault(self.final_readers((1, 1, 1, 1)), "full"), "PASS")
+        for attempts in [(1, 1, 0, 0), (1, 1, 2, 1)]:
+            with self.subTest(attempts=attempts):
+                result = self.finish_fault(self.final_readers(attempts), "full")
+                self.assertTrue(result.startswith("INVALID"))
+
+    def test_full_recovery_includes_work_on_the_survivor(self):
+        history = {"exceptionHistory": {"entries": [
+            {"taskManagerId": task()["taskmanager-id"], "timestamp": 110}]}}
+        final = self.final_readers((1, 1, 1, 1))
+        final[3]["end-time"] = 140
+        metrics = bench.recovery_metrics(history, [task()], final, 100, failover="full")
+        self.assertEqual(metrics["reclaimed"], 4)
+        self.assertEqual(metrics["recover_ms"], 40)
+
     def test_one_worker_loses_two_subtasks(self):
         """Use the first matching detection and last recovery, ignoring unrelated errors."""
         before = [task(), dict(task(), subtask=1)]
@@ -289,6 +321,9 @@ class MonitorTest(unittest.TestCase):
         history = {"exceptionHistory": {"entries": errors}}
         self.assertEqual(bench.recovery_metrics(history, before, after, 100),
                          dict(failures=1, reclaimed=2, detect_ms=12, resume_ms=20, recover_ms=39))
+        # A second attempt after a pre-existing retry contaminates the measurement.
+        self.assertIsNone(bench.recovery_metrics(history, [task(attempt=1)],
+                                                 [dict(after[0], attempt=2)], 100))
         # Duplicate evidence for reader zero cannot account for reader one.
         self.assertIsNone(bench.recovery_metrics(history, before, [after[0]] * 2, 100))
         self.assertIsNone(bench.recovery_metrics(history, [before[0]] * 2, after, 100))
