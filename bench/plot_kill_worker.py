@@ -2,7 +2,7 @@
 
 One column per scenario (no failure, kill at 75/50/25%): a bar for the mean with
 an error bar of one standard deviation. Only PASS runs are used. The time is the
-one seen by the client: wall_ms, or time_s in files written before 2026-12-15.
+one seen by the client (wall_ms, or legacy time_s) unless --metric job_ms is set.
 
 The kill fraction means a share of the mean failure-free job time in files with
 wall_ms and a share of the chunks in older ones, so the two cannot be mixed in one
@@ -15,7 +15,8 @@ WARMUP_GAP_S between two runs, so a file with appended series loses each series'
 cold run. kill_worker.py stamps a row when the run ends, so the idle gap is the
 time between two stamps minus the later run's own duration.
 
-With --compare, each LABEL=FILE pair becomes one bar of runs without a failure,
+With --compare, each LABEL=FILE pair becomes one bar for the selected scenario
+(baseline by default, or --kill-at FRACTION for time-based failures),
 for example the same setup before and after a code change; the label above each
 bar shows how many times faster it is than the first one.
 
@@ -27,6 +28,7 @@ Usage (from the repository root):
 import argparse
 import csv
 import datetime
+import math
 import statistics
 import sys
 from html import escape
@@ -52,11 +54,19 @@ def has_new_columns(row):
     return "wall_ms" in row
 
 
-def run_seconds(row):
-    """Client time of a run in seconds; 0 for a row without a time (ERROR)."""
-    if has_new_columns(row):
-        return float(row["wall_ms"] or 0) / 1000
-    return float(row["time_s"] or 0)
+def run_seconds(row, metric="wall_ms"):
+    """Read seconds without silently turning missing successful measurements into zero."""
+    field = metric if has_new_columns(row) or metric != "wall_ms" else "time_s"
+    raw = row.get(field)
+    if row["ok"] != "PASS" and not raw:
+        return 0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        sys.exit(f"missing or invalid {field} in PASS run {row.get('run', '?')}")
+    if not math.isfinite(value) or value <= 0:
+        sys.exit(f"nonpositive or invalid {field} in PASS run {row.get('run', '?')}")
+    return value if field == "time_s" else value / 1000
 
 
 def warm_rows(path):
@@ -76,7 +86,7 @@ def warm_rows(path):
             yield r
 
 
-def load_runs(paths):
+def load_runs(paths, metric="wall_ms"):
     """Times per scenario, the first PASS row for the subtitle, and the count of skipped non-PASS runs.
 
     Exits if kill runs come from both file formats, since their kill_at means different things.
@@ -86,12 +96,12 @@ def load_runs(paths):
     kill_formats = set()
     for path in paths:
         for r in warm_rows(path):
-            if r["kill_at"] not in times:
-                continue
             if r["ok"] != "PASS":
                 skipped += 1
                 continue
-            times[r["kill_at"]].append(run_seconds(r))
+            if meta and (setup(meta) != setup(r) or meta.get("system") != r.get("system")):
+                sys.exit("different systems or settings in one series; use --compare")
+            times.setdefault(r["kill_at"], []).append(run_seconds(r, metric))
             if r["kill_at"]:
                 kill_formats.add(has_new_columns(r))
             meta = meta or r
@@ -119,11 +129,15 @@ def chunk_mb(row):
 
 
 def setup(row):
-    return tuple(chunk_mb(row) if k == "chunk_mb" else row.get(k, "") for k in SETUP_KEYS)
+    """Compare CPU limits numerically, including older CSVs that used integer spelling."""
+    values = {**row, "chunk_mb": chunk_mb(row)}
+    if values.get("worker_cpus"):
+        values["worker_cpus"] = float(values["worker_cpus"])
+    return tuple(values.get(k, "") for k in SETUP_KEYS)
 
 
-def load_compare(pairs):
-    """(label, times, commit) per LABEL=FILE pair, using runs without a failure only.
+def load_compare(pairs, kill_at=None, metric="wall_ms"):
+    """(label, times, commit) per LABEL=FILE pair for one baseline or fault scenario.
 
     Exits if the files were measured with different settings, since the chart
     shows one setup for all bars and attributes the difference to the code.
@@ -134,15 +148,24 @@ def load_compare(pairs):
         label, path = pair.split("=", 1)
         times, commits = [], set()
         for r in warm_rows(path):
-            if r["kill_at"]:
+            if kill_at is None:
+                if r["kill_at"]:
+                    continue
+            elif not r["kill_at"] or float(r["kill_at"]) != kill_at:
                 continue
+            elif not has_new_columns(r):
+                sys.exit("cannot compare chunk-based failures with time-based failures")
             if r["ok"] != "PASS":
                 skipped += 1
                 continue
-            times.append(run_seconds(r))
+            if kill_at is not None and r.get("kill_count") != "1":
+                sys.exit("failure comparisons require one killed worker per run")
+            times.append(run_seconds(r, metric))
             commits.add(r["commit"])
             setups.setdefault(setup(r), set()).add(label)
             meta = meta or r
+        if not times:
+            sys.exit(f"no matching PASS runs for {label}")
         columns.append((label, times, ", ".join(sorted(commits))))
     if len(setups) > 1:
         lines = [f"  {dict(zip(SETUP_KEYS, setup))}: {', '.join(sorted(labels))}"
@@ -164,7 +187,7 @@ def render(columns, meta, skipped, title, scenario, compare, kill_unit):
 
     kill_unit: what the kill percentages are a share of, or None without kill runs.
     """
-    width, height = 820, 460
+    width, height = max(960, 200 * len(columns)), 460
     left, right, top, bottom = 64, 24, 96, 64
     plot_w, plot_h = width - left - right, height - top - bottom
     highest = max(statistics.mean(v) + (statistics.stdev(v) if len(v) > 1 else 0)
@@ -204,8 +227,8 @@ def render(columns, meta, skipped, title, scenario, compare, kill_unit):
     runs = (f"{total} runs, all matching the reference" if not skipped
             else f"{total} runs matching the reference, {skipped} other runs left out")
     out.append(f'<text x="{left}" y="58" font-size="13" class="muted">'
-               f'{escape(meta["dataset"])}, {meta["size_mb"]} MB, {meta["workers"]} Workers × '
-               f'{float(meta["worker_cpus"]):g} CPU × {meta["worker_threads"]} threads, '
+               f'{escape(meta["dataset"])}, {meta["size_mb"]} MiB, {meta["workers"]} Workers × '
+               f'{float(meta["worker_cpus"]):g} CPU × {meta["worker_threads"]} threads/readers, '
                f'{chunk_mb(meta)} MiB chunks, '
                f'{scenario}{runs}</text>')
     out.append(f'<text x="{left}" y="76" font-size="13" class="muted">'
@@ -267,25 +290,33 @@ def main():
     parser.add_argument("out", help="output SVG file")
     parser.add_argument("files", nargs="*", help="CSV files of one setup (one bar per kill scenario)")
     parser.add_argument("--compare", nargs="+", metavar="LABEL=FILE",
-                        help="one bar per file, runs without a failure only")
-    args = parser.parse_args()
+                        help="one bar per file for one scenario")
+    parser.add_argument("--kill-at", type=float, help="compare a time-based failure fraction")
+    parser.add_argument("--metric", choices=["wall_ms", "job_ms"], default="wall_ms")
+    args = parser.parse_intermixed_args()
     if bool(args.files) == bool(args.compare):
         parser.error("give either CSV files or --compare LABEL=FILE pairs")
 
+    if args.kill_at is not None and (not args.compare or not 0 <= args.kill_at < 1):
+        parser.error("--kill-at requires --compare and a fraction in [0, 1)")
     if args.compare:
-        columns, meta, skipped = load_compare(args.compare)
+        columns, meta, skipped = load_compare(args.compare, args.kill_at, args.metric)
         columns = [(label, times, f", commit {commit}") for label, times, commit in columns]
-        title = "Processing time without a failure"
+        title = ("Processing time without a failure" if args.kill_at is None
+                 else f"Worker failure at {args.kill_at * 100:g}% of mean baseline job time")
         scenario = ""
         kill_unit = None
     else:
         kill_unit = None
-        times, meta, skipped = load_runs(args.files)
-        columns = [(label, times[key], "") for key, label in SCENARIOS]
+        times, meta, skipped = load_runs(args.files, args.metric)
+        columns = [(label, times[key], "") for key, label in SCENARIOS if times[key] or not key]
+        for key in sorted(times.keys() - dict(SCENARIOS).keys(), key=float, reverse=True):
+            columns.append((f"kill at {float(key) * 100:g}%", times[key], ""))
         title = "Processing time with a Worker failure (kill -9)"
         scenario = f"commit {meta['commit']}, " if meta else ""
-        if meta and any(times[key] for key, _ in SCENARIOS if key):
+        if meta and any(times[key] for key in times if key):
             kill_unit = "mean failure-free job time" if has_new_columns(meta) else "chunks done"
+    title += f" ({args.metric})"
     if meta is None:
         sys.exit("no PASS runs in the given files")
     with open(args.out, "w") as f:
