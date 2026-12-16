@@ -44,15 +44,25 @@ python3 bench/kill_taskmanager.py --dataset flink/data/ch60x8.csv --csv /tmp/fli
 python3 bench/plot_kill_worker.py /tmp/flink.svg /tmp/flink.csv --metric job_ms
 ```
 
-1. **Measure the baseline.** Exclude one warm-up and average two failure-free
-   runs (`--warmup 1 --repeat 2`). Pass `--kill-at` without values to stop here.
+1. **Warm up each cluster.** Before every baseline and fault measurement,
+   submit the same job once without split logging. Check its result against
+   the reference, then time the second job on the same JVMs. Only the second
+   job contributes timings and split counts. Average two measured baselines
+   (`--repeat 2`). Pass `--kill-at` without values to stop here.
 2. **Kill one TaskManager** at 25%, 50% or 75% of mean `job_ms`, twice per
    threshold. REST polling and waiting for an active reader can delay the kill.
    Completed splits are diagnostic only.
 3. **Verify recovery.** Readers must start 2+2. Each worker has four benchmark
    slots so the survivor can run all four readers on its two CPUs. Docker
    leaves the victim down. Flink retries affected regions without checkpoints
-   up to three times, with a 2 s delay after detection.
+   up to three times, with no added delay after detection (`--restart-delay 0`).
+
+For a cold JVM reference, repeat the command with `--cold` and a new CSV.
+For the delayed variant, use `--restart-delay 2` in a separate series.
+The delay takes nonnegative integer seconds and only applies to fixed-delay
+restarts. The existing `--warmup N` option adds N discarded runs on separate
+clusters (default 0). It is independent of the per-cluster warm-up.
+The JSONL sidecar records the cold flag, delay and any warm-up job ID.
 
 The default heartbeat interval/timeout is 10 s/50 s. Use `--heartbeat short`
 for 1 s/8 s. RPC failures can trigger earlier detection. Run each heartbeat

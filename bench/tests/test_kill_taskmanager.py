@@ -125,6 +125,9 @@ class PlacementTest(unittest.TestCase):
         fixed = bench.Cluster(dataset, 2, "fixed-delay")
         default = bench.Cluster(dataset, 2, "cluster-default")
         self.assertIn("restart-strategy.type: fixed-delay", fixed.env["FLINK_JOBMANAGER_EXTRA"])
+        self.assertIn("fixed-delay.delay: 0 s", fixed.env["FLINK_JOBMANAGER_EXTRA"])
+        delayed = bench.Cluster(dataset, 2, "fixed-delay", restart_delay=2)
+        self.assertIn("fixed-delay.delay: 2 s", delayed.env["FLINK_JOBMANAGER_EXTRA"])
         self.assertNotIn("restart-strategy.type", default.env["FLINK_JOBMANAGER_EXTRA"])
         self.assertIn("failover-strategy: region", fixed.env["FLINK_JOBMANAGER_EXTRA"])
         self.assertIn("mode: SLOTS", fixed.env["FLINK_JOBMANAGER_EXTRA"])
@@ -225,6 +228,38 @@ class MonitorTest(unittest.TestCase):
             result, cluster = self.simulate(timeline, 9 if len(timeline) == 2 else 5, 0)
             self.assertTrue(result.startswith("INVALID"))
             cluster.kill.assert_not_called()
+
+    def test_warmup_is_not_a_measurement(self):
+        cluster = bench.Cluster(Path(__file__), 2, "fixed-delay", parallelism=2)
+        warm = {"jid": "warm", "state": "FINISHED"}
+        cluster.get = Mock(side_effect=[
+            {"jobs": [warm]}, {"jobs": [warm]}, {"jobs": [warm, {"jid": "timed"}]},
+            self.finished, {"subtasks": [task("FINISHED"), dict(task("FINISHED"), subtask=1,
+                                                              **{"taskmanager-id": "other"})]}])
+        args = Mock(jar=Path(__file__), dataset=Path(__file__), parallelism=2, timeout=3, cold=False)
+        with patch.object(bench, "run", side_effect=["", json.dumps(REF)]) as run, \
+                patch.object(bench.subprocess, "Popen") as process:
+            client = cluster.start_job(args, None, REF)
+            self.addCleanup(cluster.log_file.close)
+            client.poll.return_value = None
+            self.assertEqual(run.call_args.args[0] + ["--report-splits"], process.call_args.args[0])
+            self.assertEqual(bench.monitor(cluster, client, None, 3)[0], "PASS")
+            self.assertEqual(cluster.get.call_args_list[3].args[0], "/jobs/timed")
+
+    def test_bad_warmup_result_prevents_measurement(self):
+        cluster = bench.Cluster(Path(__file__), 2, "fixed-delay")
+        args = Mock(jar=Path(__file__), dataset=Path(__file__), parallelism=4, timeout=3, cold=False)
+        with patch.object(bench, "run", side_effect=["", json.dumps(dict(REF, count=0))]), \
+                patch.object(bench.subprocess, "Popen") as process:
+            with self.assertRaisesRegex(RuntimeError, "differs from ref"):
+                cluster.start_job(args, None, REF)
+            process.assert_not_called()
+
+    def test_unrelated_jobs_still_rejected(self):
+        cluster = Mock(submitted=time.monotonic(), observations={"warmup_jid": "warm"})
+        cluster.get.return_value = {"jobs": [{"jid": jid} for jid in ("timed", "warm", "extra")]}
+        with self.assertRaisesRegex(RuntimeError, "multiple jobs"):
+            bench.monitor(cluster, Mock(), None, 3)
 
     def test_failed_job_is_not_a_time_result(self):
         """Fail if the job is in a terminal state other than FINISHED."""
@@ -342,19 +377,22 @@ class CsvCompatibilityTest(unittest.TestCase):
             argv = ["bench", "--dataset", __file__, "--jar", __file__, "--csv", str(path)]
             runs = [({"ok": "PASS", "job_ms": ms, "wall_ms": ms + 100, "kill_at": f,
                       "kill_count": int(f is not None)}, {"readers": {}, "slots_per_worker": 4})
-                    for ms, f in zip([9000, 1000, 2000] + [3000] * 6,
-                                     [None] * 3 + [.25, .5, .75] * 2)]
+                    for ms, f in zip([1000, 2000] + [3000] * 6,
+                                     [None] * 2 + [.25, .5, .75] * 2)]
             with patch.object(sys, "argv", argv), patch.object(bench, "load_reference", return_value=REF), \
                     patch.object(bench, "run", return_value="test"), patch.object(
                     bench, "scenario", side_effect=runs) as scenario, patch("builtins.print"):
                 bench.main()
-            self.assertEqual(scenario.call_count, 9)
-            self.assertEqual(scenario.call_args_list[3].args[2:], (.25, 1500))
+            self.assertEqual(scenario.call_count, 8)
+            settings = scenario.call_args.args[0]
+            self.assertFalse(settings.cold)
+            self.assertEqual(settings.restart_delay, 0)
+            self.assertEqual(scenario.call_args_list[2].args[2:], (.25, 1500))
             with path.open() as stream:
                 reader = csv.DictReader(stream)
                 self.assertEqual(reader.fieldnames, CSV_FIELDS)
                 rows = list(reader)
-            self.assertEqual([r["run"] for r in rows], list(map(str, range(1, 10))))
+            self.assertEqual([r["run"] for r in rows], list(map(str, range(1, 9))))
             self.assertEqual(rows[0]["system"], "flink")
             self.assertEqual(rows[0]["worker_cpus"], "2.0")
             self.assertEqual(load_runs([path])[0][""], [1.1, 2.1])
