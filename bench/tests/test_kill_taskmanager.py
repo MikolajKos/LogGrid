@@ -4,12 +4,14 @@ import csv
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kill_taskmanager as bench
+import plot_kill_worker as plot
 from kill_worker import CSV_FIELDS, append_csv
 from plot_kill_worker import load_compare, load_runs
 
@@ -19,7 +21,7 @@ REF = {"count": 2, "errors": 1, "scale": 10**10, "sum_scaled": 3,
 
 def vertex(status="RUNNING"):
     """Build a mock operator summary with one split reader in the requested state."""
-    return {"id": "reader", "name": "Split Reader", "tasks": {status: 1}}
+    return {"id": "reader", "name": "Source: Telemetry CSV -> PartitionAggregate", "tasks": {status: 1}}
 
 
 def task(status="RUNNING", attempt=0):
@@ -70,12 +72,13 @@ class PlacementTest(unittest.TestCase):
     Simulated REST and Docker records let these tests cover stale task states, ambiguous
     addresses and unrelated Compose projects without stopping real containers.
     """
-    def test_prefer_reader_and_skip_subtask_that_stopped(self):
-        """Select a running reader even if another operator appears first in the overview."""
-        job = {"vertices": [{"id": "src", "name": "Source", "tasks": {"RUNNING": 1}}, vertex()]}
-        fetch = Mock(return_value={"subtasks": [task("FINISHED"), task()]})
-        self.assertEqual(next(bench.live_subtasks(job, fetch)), ("reader", task()))
-        fetch.assert_called_once_with("reader")
+    def test_only_the_telemetry_source_can_be_selected(self):
+        """The collect sink can stay active after all input processing has finished."""
+        cluster = Mock()
+        cluster.get.return_value = {"subtasks": [task()]}
+        job = {"vertices": [{"id": "sink", "name": "Sink"}, vertex()]}
+        self.assertEqual(bench.source_tasks(cluster, "/jobs/test", job), [task()])
+        cluster.get.assert_called_once_with("/jobs/test/vertices/reader")
 
     def test_map_flink_resource_id_via_own_docker_ip(self):
         """Resolve the IP in a Flink ID and reject zero or multiple matching containers."""
@@ -122,12 +125,26 @@ class PlacementTest(unittest.TestCase):
         fixed = bench.Cluster(dataset, 2, "fixed-delay")
         default = bench.Cluster(dataset, 2, "cluster-default")
         self.assertIn("restart-strategy.type: fixed-delay", fixed.env["FLINK_JOBMANAGER_EXTRA"])
-        self.assertEqual(default.env["FLINK_JOBMANAGER_EXTRA"], "")
+        self.assertNotIn("restart-strategy.type", default.env["FLINK_JOBMANAGER_EXTRA"])
+        self.assertIn("failover-strategy: region", fixed.env["FLINK_JOBMANAGER_EXTRA"])
+        self.assertIn("mode: SLOTS", fixed.env["FLINK_JOBMANAGER_EXTRA"])
+        self.assertEqual(fixed.slots, 4)
+        self.assertEqual(fixed.parallelism, 4)
         self.assertNotEqual(fixed.compose[-1], default.compose[-1])
 
 
 class ProgressTest(unittest.TestCase):
     """Exercise progress tracking independently of Docker's log delivery timing."""
+
+    def test_progress_consumes_all_available_log_blocks(self):
+        """Flink may write several MiB before the first progress sample."""
+        cluster = bench.Cluster(Path(__file__), 2, "fixed-delay")
+        cluster.total = 3
+        with tempfile.TemporaryFile() as log:
+            cluster.log_file = log
+            log.write(b"LOGGRID_SPLIT_DONE 0\n" + b"noise\n" * 400000 + b"LOGGRID_SPLIT_DONE 1\n")
+            log.flush()
+            self.assertEqual(cluster.progress(), 2)
 
     def test_split_ids_are_unique_and_partial_lines_wait(self):
         """A retry can repeat an ID and a poll can end in the middle of a number."""
@@ -150,133 +167,180 @@ class ProgressTest(unittest.TestCase):
 
 
 class MonitorTest(unittest.TestCase):
-    """Exercise the monitor against scripted job states instead of a live cluster.
+    """Simulate REST snapshots without requiring running containers."""
 
-    The tests distinguish a confirmed retry from a job that finishes before or during failure
-    injection. They also check that a failed job cannot supply a successful timing result.
-    """
-    def simulate(self, timeline, threshold, ending_attempt):
-        """Replay a sequence of REST job snapshots and return the outcome and mock cluster.
-
-        Each job status request advances the timeline. The threshold counts splits and
-        ending_attempt controls the final attempt number. The outcome contains the duration,
-        recovery flag and kill flag.
-        """
-        cluster = Mock()
-        cluster.total = 10
-        cluster.progress.side_effect = lambda: current.get("done", 5)
+    def simulate(self, timeline, threshold, ending_attempt=1):
+        """Advance the timeline only for job requests, preserving the current vertex state."""
+        cluster = Mock(observations={}, submitted=time.monotonic(), parallelism=1, workers=1, placement={}, timing={}, killed_at="3/10")
+        cluster.kill_wall = time.time()
+        cluster.kill_mono = time.monotonic()
         phases = iter(timeline)
         current = None
 
         def get(path):
-            """Answer a simulated REST request using the current job snapshot.
-
-            Only a job status poll advances time. A vertex lookup reports the subtask belonging
-            to the current phase.
-            """
+            """Serve source attempts and failure timestamps for the simulated job."""
             nonlocal current
             if path == "/jobs/overview":
                 return {"jobs": [{"jid": "test"}]}
             if path.endswith("/exceptions"):
-                return {"root-exception": "no restart"}
+                return {"exceptionHistory": {"entries": [
+                    {"taskManagerId": task()["taskmanager-id"], "timestamp": 110}]}}
             if path.endswith("/vertices/reader"):
-                return {"subtasks": [task("FINISHED" if current["state"] == "FINISHED" else "RUNNING",
-                                          ending_attempt if current["state"] == "FINISHED" else 0)]}
+                final = current["state"] == "FINISHED"
+                t = task("FINISHED", ending_attempt) if final else task()
+                if final:
+                    t.update({"end-time": 128, "status-duration": {"RUNNING": 6}})
+                return {"subtasks": [t]}
             current = next(phases)
             return current
 
         cluster.get.side_effect = get
-        proc = Mock()
-        proc.poll.return_value = None
-        result = bench.monitor(cluster, proc, threshold, 3)
-        return result[:3], cluster
+        cluster.kill.side_effect = lambda t: cluster.timing.update(t_kill_ms=108) or "worker"
+        result, _ = bench.monitor(cluster, Mock(), threshold, 3)
+        return result, cluster
 
-    def test_uses_rest_duration_and_detects_retry(self):
-        """Verify that a later attempt confirms recovery and Flink supplies the elapsed time.
+    running = {"state": "RUNNING", "vertices": [vertex()], "duration": 8}
+    finished = {"state": "FINISHED", "vertices": [vertex()], "start-time": 100, "end-time": 130}
 
-        Progress crosses the threshold while the REST duration stays unchanged.
-        """
-        running = {"state": "RUNNING", "vertices": [vertex()]}
-        result, cluster = self.simulate([dict(running, duration=8, done=4), dict(running, duration=8, done=5),
-                                         dict(running, duration=8),
-                                         {"state": "FINISHED", "duration": 30}], 5, 1)
-        self.assertEqual(result, (30, True, True))
+    def test_time_threshold_and_rest_metrics(self):
+        """Cross the time threshold regardless of the chunk count."""
+        verdict, cluster = self.simulate([dict(self.running, duration=4), self.running,
+                                          self.running, self.finished], 5)
+        self.assertEqual(verdict, "PASS")
+        self.assertEqual(cluster.timing["job_ms"], 30)
+        self.assertEqual(cluster.timing["detect_ms"], 2)
+        self.assertEqual(cluster.timing["resume_ms"], 14)
+        self.assertEqual(cluster.timing["recover_ms"], 20)
         cluster.kill.assert_called_once_with(task())
+        cluster.progress.assert_called_once()
 
-    def test_kill_with_no_new_attempt_is_not_recovery(self):
-        """Distinguish a successful Docker kill from a confirmed Flink retry."""
-        running = {"state": "RUNNING", "vertices": [vertex()], "duration": 8}
-        result, cluster = self.simulate([running, running, {"state": "FINISHED", "duration": 20}], 5, 0)
-        self.assertEqual(result, (20, False, True))
-        cluster.kill.assert_called_once()
+    def test_no_retry_is_invalid(self):
+        """A successful Docker command alone cannot prove recovery."""
+        result, _ = self.simulate([self.running, self.running, self.finished], 5, 0)
+        self.assertTrue(result.startswith("INVALID"))
 
     def test_finish_before_threshold_or_during_selection_never_kills(self):
-        """Leave workers alone if the job finishes before the monitor can stop one."""
-        finished = {"state": "FINISHED", "duration": 8}
-        running = {"state": "RUNNING", "vertices": [vertex()], "duration": 5}
-        for timeline in ([finished], [running, finished, finished]):
-            result, cluster = self.simulate(timeline, 5, 0)
-            self.assertEqual(result, (8, False, False))
+        """Do not interrupt a finished job even if a stale subtask still appears active."""
+        for timeline in ([self.running, self.finished], [self.running, self.finished, self.finished]):
+            result, cluster = self.simulate(timeline, 9 if len(timeline) == 2 else 5, 0)
+            self.assertTrue(result.startswith("INVALID"))
             cluster.kill.assert_not_called()
 
-    def test_elapsed_time_and_exhausted_input_cannot_trigger_a_kill(self):
-        """A slow job below threshold and a fully read input are both ineligible."""
-        running = {"state": "RUNNING", "vertices": [vertex()], "duration": 9000}
-        result, cluster = self.simulate([dict(running, done=4), dict(running, done=10),
-                                         {"state": "FINISHED", "duration": 9100}], 5, 0)
-        cluster.kill.assert_not_called()
-        self.assertEqual(result, (9100, False, False))
-
     def test_failed_job_is_not_a_time_result(self):
-        """Require the monitor to raise when Flink reports a failed job."""
+        """Fail if the job is in a terminal state other than FINISHED."""
         with self.assertRaisesRegex(RuntimeError, "FAILED"):
-            self.simulate([{"state": "FAILED"}], None, 0)
+            self.simulate([{"state": "FAILED"}], None)
+
+    def test_baseline_with_concentrated_readers_is_invalid(self):
+        """Four available slots alone do not prove both workers processed the input."""
+        cluster = Mock(observations={}, submitted=time.monotonic(), parallelism=2, workers=2, placement={}, timing={})
+        cluster.get.side_effect = [{"jobs": [{"jid": "test"}]}, self.finished,
+                                   {"subtasks": [task("FINISHED"), dict(task("FINISHED"), subtask=1)]}]
+        result, _ = bench.monitor(cluster, Mock(), None, 2)
+        self.assertIn("placement", result)
+
+    def test_one_worker_loses_two_subtasks(self):
+        """Use the first matching detection and last recovery, ignoring unrelated errors."""
+        before = [task(), dict(task(), subtask=1)]
+        after = [dict(task("FINISHED", 1), subtask=i, **{"end-time": end,
+                 "status-duration": {"RUNNING": 5}}) for i, end in enumerate([125, 139])]
+        errors = [{"timestamp": stamp, "taskManagerId": task()["taskmanager-id"]}
+                  for stamp in [115, 98, 112]]
+        errors.append({"timestamp": 101, "taskManagerId": "foreign"})
+        history = {"exceptionHistory": {"entries": errors}}
+        self.assertEqual(bench.recovery_metrics(history, before, after, 100),
+                         dict(failures=1, reclaimed=2, detect_ms=12, resume_ms=20, recover_ms=39))
+        self.assertIsNone(bench.recovery_metrics(history, before, after[:1], 100))
+        self.assertIsNone(bench.recovery_metrics({"exceptionHistory": {"entries": []}},
+                                                 before, after, 100))
 
 
 class CsvCompatibilityTest(unittest.TestCase):
-    """Check that the existing LogGrid plotter can consume Flink benchmark rows."""
+    """Use the real LogGrid CSV writer and plot reader at the integration boundary."""
+
     def test_default_series_and_cpu_compatibility(self):
-        """The plotter must retain a baseline and accept equivalent CPU limits only."""
+        """Warm-up must not affect the mean, the number of baselines or either time column."""
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir, "flink.csv")
             argv = ["bench", "--dataset", __file__, "--jar", __file__, "--csv", str(path)]
-            with patch.object(sys, "argv", argv), patch.object(bench, "run", side_effect=[
-                    json.dumps(REF), "test"]), patch.object(bench, "scenario", return_value={
-                    "ok": "PASS", "time_s": 1}) as scenario, patch("builtins.print"):
+            runs = [({"ok": "PASS", "job_ms": ms, "wall_ms": ms + 100, "kill_at": f,
+                      "kill_count": int(f is not None)}, {"readers": {}, "slots_per_worker": 4})
+                    for ms, f in zip([9000, 1000, 2000] + [3000] * 6,
+                                     [None] * 3 + [.25, .5, .75] * 2)]
+            with patch.object(sys, "argv", argv), patch.object(bench, "load_reference", return_value=REF), \
+                    patch.object(bench, "run", return_value="test"), patch.object(
+                    bench, "scenario", side_effect=runs) as scenario, patch("builtins.print"):
                 bench.main()
-            self.assertEqual(scenario.call_count, 8)
+            self.assertEqual(scenario.call_count, 9)
+            self.assertEqual(scenario.call_args_list[3].args[2:], (.25, 1500))
             with path.open() as stream:
-                rows = list(csv.DictReader(stream))
+                reader = csv.DictReader(stream)
+                self.assertEqual(reader.fieldnames, CSV_FIELDS)
+                rows = list(reader)
+            self.assertEqual([r["run"] for r in rows], list(map(str, range(1, 10))))
+            self.assertEqual(rows[0]["system"], "flink")
             self.assertEqual(rows[0]["worker_cpus"], "2.0")
+            self.assertEqual(load_runs([path])[0][""], [1.1, 2.1])
+            self.assertEqual(load_runs([path], "job_ms")[0][""], [1, 2])
             for cpu in ("2", "3"):
                 other = Path(temp_dir, cpu + ".csv")
-                for row in rows[:2]:
-                    append_csv(other, dict(row, worker_cpus=cpu))
+                for row in rows:
+                    append_csv(other, dict(row, worker_cpus=cpu, system="loggrid"))
                 pairs = [f"Flink={path}", f"LogGrid={other}"]
                 if cpu == "2":
-                    columns, _, _ = load_compare(pairs)
-                    self.assertTrue(all(values for _, values, _ in columns))
+                    self.assertEqual(load_compare(pairs, .5, "job_ms")[0][1][1], [3, 3])
+                    with self.assertRaises(SystemExit):
+                        load_runs([path, other])
                 else:
                     with self.assertRaises(SystemExit):
                         load_compare(pairs)
 
-    def test_same_header_and_plotter_reads_baseline_and_fault(self):
-        """Write an example series and read it back through the plotter.
+    def test_chart_cli_selects_correct_seconds_and_threshold(self):
+        """Check rendered values with the metric option both before and after the CSV."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path, chart = Path(temp_dir, "result.csv"), Path(temp_dir, "chart.svg")
+            for fraction in (None, .5):
+                append_csv(path, dict(system="flink", worker_cpus=2.0, job_ms=1234,
+                                      wall_ms=5678, kill_at=fraction, kill_count=int(bool(fraction)),
+                                      warmup=0, ok="PASS"))
+            for argv, label in [
+                    (["--metric", "job_ms", str(path)], "1.23 s"),
+                    ([str(path), "--metric", "wall_ms"], "5.68 s"),
+                    (["--metric", "job_ms", "--kill-at", "0.5",
+                      "--compare", f"Flink={path}"], "1.23 s")]:
+                with patch.object(sys, "argv", ["plot", str(chart), *argv]), patch("builtins.print"):
+                    plot.main()
+                self.assertIn(label, chart.read_text())
 
-        The first baseline is a warm-up. The invalid run counts as skipped, leaving one baseline
-        and one fault duration for the chart.
-        """
+    def test_legacy_baseline_and_time_based_failure_are_distinct(self):
+        """Old files can still supply baseline wall time, never a time-based kill."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir, "old.csv")
+            path.write_text("timestamp,time_s,kill_at,ok,commit\n"
+                            "2026-01-01T10:00:00,1,,PASS,a\n"
+                            "2026-01-01T10:00:02,2,,PASS,a\n"
+                            "2026-01-01T10:00:05,3,0.5,PASS,a\n")
+            self.assertEqual(load_compare([f"old={path}"])[0][0][1], [2])
+            with self.assertRaisesRegex(SystemExit, "chunk-based"):
+                load_compare([f"old={path}"], .5)
+
+    def test_missing_time_never_becomes_zero(self):
+        """A legacy time_s key silently discarded by DictWriter must fail visibly."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir, "bad.csv")
+            append_csv(path, {"time_s": 1.5, "ok": "PASS"})
+            with self.assertRaisesRegex(SystemExit, "wall_ms"):
+                load_runs([path])
+
+    def test_invalid_runs_skipped_and_custom_threshold_retained(self):
+        """Explicit warmup replaces the old first-row heuristic."""
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir, "result.csv")
-            for second, values in enumerate((("PASS", None, 1), ("PASS", None, 2),
-                                              ("INVALID", .5, 3), ("PASS", .5, 4))):
-                verdict, fraction, duration = values
-                append_csv(path, {"timestamp": f"2026-01-01T10:00:0{second}",
-                                  "time_s": duration, "kill_at": fraction, "ok": verdict})
-            self.assertEqual(path.read_text().splitlines()[0].split(","), CSV_FIELDS)
+            for verdict, fraction in [("PASS", None), ("INVALID", .5), ("PASS", .33)]:
+                append_csv(path, {"wall_ms": 4000, "kill_at": fraction, "ok": verdict})
             times, _, skipped = load_runs([path])
-            self.assertEqual(times[""], [2])
-            self.assertEqual(times["0.5"], [4])
+            self.assertEqual(times[""], [4])
+            self.assertEqual(times["0.33"], [4])
             self.assertEqual(skipped, 1)
 
 

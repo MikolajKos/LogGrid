@@ -24,8 +24,9 @@ services:
       - |
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
-        taskmanager.numberOfTaskSlots: 2
+        taskmanager.numberOfTaskSlots: ${FLINK_TM_SLOTS:-2}
         parallelism.default: 4
+        ${FLINK_TASKMANAGER_EXTRA:-}
     deploy:
       replicas: 2
       resources:
