@@ -95,21 +95,45 @@ public class TelemetryJobTest {
     private TelemetryJob.Stats read(String text) throws Exception {
         var file = temp.newFile();
         Files.writeString(file.toPath(), text);
-        var format = new TelemetryJob.ChunkInputFormat(new Path(file.toURI()));
-        format.configure(new Configuration());
+        var path = new Path(file.toURI());
+        var format = new TelemetryJob.ChunkFormat(false);
         var stats = new TelemetryJob.Stats();
-        for (var split : format.createInputSplits(4)) {
-            format.open(split);
-            try {
-                String line;
-                while ((line = format.nextRecord("")) != null) {
-                    stats.add(TelemetryJob.parseLine(line));
+        for (var split : TelemetryJob.enumerateChunks(new Path[]{path}, 4)) {
+            try (var reader = format.createReader(new Configuration(), split)) {
+                for (var batch = reader.readBatch(); batch != null; batch = reader.readBatch()) {
+                    for (var row = batch.next(); row != null; row = batch.next()) {
+                        stats.add(TelemetryJob.parseLine(row.getRecord()));
+                    }
+                    batch.releaseBatch();
                 }
-            } finally {
-                format.close();
             }
         }
         return stats;
+    }
+
+    @Test
+    public void bulkReaderPreservesRowsAcrossBatchBoundaries() throws Exception {
+        for (int rows : new int[]{0, 4095, 4096, 4097, 8192}) {
+            var stats = read(",,,1\n".repeat(rows));
+            assertThat(stats.count).isEqualTo(rows);
+            assertThat(stats.sum).isEqualTo(rows * 10_000_000_000L);
+            assertThat(stats.errors).isZero();
+        }
+    }
+
+    @Test
+    public void enumeratedSplitsAreStableRegardlessOfParallelism() throws Exception {
+        var file = temp.newFile();
+        long chunk = 5L * 1024 * 1024;
+        try (var data = new RandomAccessFile(file, "rw")) {
+            data.setLength(chunk + 42);
+        }
+        for (int parallelism : new int[]{1, 4}) {
+            var splits = TelemetryJob.enumerateChunks(new Path[]{new Path(file.toURI())}, parallelism);
+            assertThat(splits).extracting(s -> s.splitId()).containsExactly("0", "1");
+            assertThat(splits).extracting(s -> s.offset()).containsExactly(0L, chunk);
+            assertThat(splits).extracting(s -> s.length()).containsExactly(chunk, 42L);
+        }
     }
 
     @Test
