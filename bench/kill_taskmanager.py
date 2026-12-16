@@ -111,11 +111,11 @@ class Cluster:
     and exposes its state. TaskManagers execute the work and are the only containers eligible
     for failure injection.
     """
-    def __init__(self, dataset, workers, restart, *, failover="region", heartbeat="default", parallelism=None):
+    def __init__(self, dataset, workers, restart, *, failover="region", heartbeat="default", parallelism=None, restart_delay=0):
         """Prepare the Compose command and environment without starting containers.
 
         Mount the dataset directory and choose the restart policy. The fixed-delay option allows
-        three retries with a two-second delay. Spare slots let the surviving workers run
+        three retries with a configurable delay. Spare slots let the surviving workers run
         the same source parallelism without increasing their CPU quotas.
         """
         self.workers = workers
@@ -148,7 +148,7 @@ class Cluster:
             self.env["FLINK_JOBMANAGER_EXTRA"] += (
                 "\nrestart-strategy.type: fixed-delay"
                 "\nrestart-strategy.fixed-delay.attempts: 3"
-                "\nrestart-strategy.fixed-delay.delay: 2 s"
+                f"\nrestart-strategy.fixed-delay.delay: {restart_delay} s"
             )
         self.compose = ["docker", "compose", "--env-file", os.devnull, "-f",
                         str(FLINK / "docker-compose.yml"), "-p", "loggrid61-" + uuid.uuid4().hex[:12]]
@@ -183,22 +183,28 @@ class Cluster:
         """Read a REST path such as /overview from this run's JobManager."""
         return get_json(self.url + path)
 
-    def start_job(self, jar, dataset, parallelism, output):
-        """Copy the job JAR into the cluster and submit it through the Flink CLI.
+    def start_job(self, args, output, reference):
+        """Only the timed submission emits split markers, even when logs replay history."""
+        run(self.compose + ["cp", str(args.jar), "jobmanager:/tmp/benchmark.jar"], env=self.env)
+        command = self.compose + [
+            "exec", "-T", "jobmanager", "flink", "run", "-p", str(args.parallelism),
+            "/tmp/benchmark.jar", f"/data/{args.dataset.name}",
+        ]
+        if not getattr(args, "cold", True):
+            result = run(command, env=self.env, timeout=args.timeout)
+            validate_stats(read_stats(result), reference)
+            jobs = self.get("/jobs/overview")["jobs"]
+            if len(jobs) != 1 or jobs[0]["state"] != "FINISHED":
+                raise RuntimeError("expected one finished warm-up job")
+            self.observations["warmup_jid"] = jobs[0]["jid"]
 
-        Return the running client process so monitor can poll Flink concurrently. The client
-        writes logs and the final JSON result to the supplied output file.
-        """
-        run(self.compose + ["cp", str(jar), "jobmanager:/tmp/benchmark.jar"], env=self.env)
         self.log_file = tempfile.TemporaryFile()
         self.log_process = subprocess.Popen(
             self.compose + ["logs", "--follow", "--no-color", "taskmanager"],
             env=self.env, stdout=self.log_file)
         self.submitted = time.monotonic()
-        return subprocess.Popen(self.compose + [
-            "exec", "-T", "jobmanager", "flink", "run", "-p", str(parallelism),
-            "/tmp/benchmark.jar", f"/data/{dataset.name}", "--report-splits",
-        ], env=self.env, stdout=output, stderr=subprocess.STDOUT)
+        return subprocess.Popen(command + ["--report-splits"], env=self.env,
+                                stdout=output, stderr=subprocess.STDOUT)
 
     def progress(self):
         """Count unique exhausted 5 MiB splits across all TaskManagers.
@@ -406,7 +412,8 @@ def monitor(cluster, client, threshold_ms, timeout):
     lost = []
     while time.monotonic() < deadline:
         if path is None:
-            jobs = cluster.get("/jobs/overview")["jobs"]
+            jobs = [job for job in cluster.get("/jobs/overview")["jobs"]
+                    if job["jid"] != cluster.observations.get("warmup_jid")]
             if len(jobs) > 1:
                 raise RuntimeError("multiple jobs in the isolated benchmark cluster")
             if not jobs:
@@ -426,9 +433,10 @@ def monitor(cluster, client, threshold_ms, timeout):
 
 
 def scenario(args, reference, fraction, baseline_ms):
-    """Run one isolated job. Keep failed measurements and always tear down the cluster."""
+    """Run one measurement, retaining cold/2 s for callers predating the CLI options."""
     cluster = Cluster(args.dataset, args.workers, args.restart, failover=args.failover,
-                      heartbeat=args.heartbeat, parallelism=args.parallelism)
+                      heartbeat=args.heartbeat, parallelism=args.parallelism,
+                      restart_delay=getattr(args, "restart_delay", 2))
     row = cluster.timing
     row.update(kill_at=fraction, kill_count=int(fraction is not None), ref_count=reference["count"])
     started = False
@@ -436,7 +444,7 @@ def scenario(args, reference, fraction, baseline_ms):
         threshold = None if fraction is None else fraction * baseline_ms
         cluster.start()
         with tempfile.TemporaryFile() as output:
-            client = cluster.start_job(args.jar, args.dataset, args.parallelism, output)
+            client = cluster.start_job(args, output, reference)
             started = True
             try:
                 verdict, deadline = monitor(cluster, client, threshold, args.timeout)
@@ -482,7 +490,9 @@ def main():
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--parallelism", type=int, help="default: two readers per worker")
     parser.add_argument("--repeat", type=int, default=2)
-    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--warmup", type=int, default=0, help="extra discarded runs on separate clusters")
+    parser.add_argument("--cold", action="store_true", help="skip the in-cluster JVM warm-up")
+    parser.add_argument("--restart-delay", type=int, help="fixed restart delay in seconds (default: 0)")
     parser.add_argument("--kill-at", type=float, nargs="*", default=[0.25, 0.5, 0.75],
                         help="fractions of mean failure-free job_ms; empty for baseline only")
     parser.add_argument("--restart", choices=["fixed-delay", "cluster-default"], default="fixed-delay")
@@ -491,6 +501,10 @@ def main():
     parser.add_argument("--timeout", type=float, default=240)
     parser.add_argument("--csv", type=Path)
     args = parser.parse_args()
+    if args.restart_delay is not None and (args.restart_delay < 0 or args.restart != "fixed-delay"):
+        parser.error("--restart-delay requires fixed-delay and nonnegative seconds")
+    if args.restart == "fixed-delay" and args.restart_delay is None:
+        args.restart_delay = 0
     args.dataset, args.jar = args.dataset.resolve(), args.jar.resolve()
     if args.parallelism is None:
         args.parallelism = args.workers * 2
@@ -518,7 +532,8 @@ def main():
                    workers=args.workers, worker_cpus=2.0, worker_threads=args.parallelism // args.workers,
                    chunk_mb=CHUNK_MB)
     print(f"Results: {csv_path} (workers={args.workers}, p={args.parallelism}, "
-          f"restart={args.restart}, failover={args.failover}, heartbeat={args.heartbeat})", flush=True)
+          f"cold={args.cold}, restart={args.restart}, delay_s={args.restart_delay}, "
+          f"failover={args.failover}, heartbeat={args.heartbeat})", flush=True)
 
     def record(fraction=None, baseline_ms=None, warmup=False):
         """Write one LogGrid row plus the run's actual placement outside the shared schema."""
@@ -530,7 +545,8 @@ def main():
         append_csv(csv_path, row)
         with metadata.open("a") as stream:
             print(json.dumps(dict(run=row["run"], parallelism=args.parallelism, **observed,
-                                  restart=args.restart, failover=args.failover,
+                                  restart=args.restart, restart_delay_s=args.restart_delay,
+                                  cold=args.cold, failover=args.failover,
                                   heartbeat=args.heartbeat, rest_refresh_ms=50, baseline_job_ms=baseline_ms)), file=stream)
         print(f"run {row['run']} {row['ok']} job_ms={row.get('job_ms')} "
               f"wall_ms={row.get('wall_ms')} readers={list(observed['readers'].values())}", flush=True)
