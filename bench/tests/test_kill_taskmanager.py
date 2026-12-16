@@ -93,7 +93,7 @@ class PlacementTest(unittest.TestCase):
         Only the container listing and inspection commands may run. A third command would
         attempt to stop the container.
         """
-        cluster = bench.Cluster(Path("/tmp/example.csv"), 2, "fixed-delay")
+        cluster = bench.Cluster(Path(__file__), 2, "fixed-delay")
         tm = {"Id": "a" * 64, "Config": {"Hostname": "a" * 12,
               "Labels": {"com.docker.compose.project": "unrelated",
                          "com.docker.compose.service": "taskmanager"}},
@@ -103,14 +103,50 @@ class PlacementTest(unittest.TestCase):
                 cluster.kill(task())
             self.assertEqual(command.call_count, 2)
 
+    def test_input_finishes_during_container_lookup(self):
+        """Check progress again after Docker inspection before sending a kill."""
+        cluster = bench.Cluster(Path(__file__), 2, "fixed-delay")
+        tm = {"Id": "a" * 64, "Config": {"Hostname": "a" * 12,
+              "Labels": {"com.docker.compose.project": cluster.compose[-1],
+                         "com.docker.compose.service": "taskmanager"}},
+              "NetworkSettings": {"Networks": {"isolated": {"IPAddress": "172.20.0.4"}}}}
+        with patch.object(bench, "run", side_effect=[tm["Id"], json.dumps([tm])]) as command, \
+                patch.object(cluster, "progress", return_value=cluster.total):
+            self.assertIsNone(cluster.kill(task()))
+            self.assertIsNone(cluster.killed_at)
+            self.assertEqual(command.call_count, 2)
+
     def test_restart_strategy_is_injected_only_into_this_cluster(self):
         """Check that separate runs use distinct project names and independent restart settings."""
-        dataset = Path("/tmp/example.csv")
+        dataset = Path(__file__)
         fixed = bench.Cluster(dataset, 2, "fixed-delay")
         default = bench.Cluster(dataset, 2, "cluster-default")
         self.assertIn("restart-strategy.type: fixed-delay", fixed.env["FLINK_JOBMANAGER_EXTRA"])
         self.assertEqual(default.env["FLINK_JOBMANAGER_EXTRA"], "")
         self.assertNotEqual(fixed.compose[-1], default.compose[-1])
+
+
+class ProgressTest(unittest.TestCase):
+    """Exercise progress tracking independently of Docker's log delivery timing."""
+
+    def test_split_ids_are_unique_and_partial_lines_wait(self):
+        """A retry can repeat an ID and a poll can end in the middle of a number."""
+        cluster = bench.Cluster(Path(__file__), 2, "fixed-delay")
+        cluster.total = 20
+        with tempfile.TemporaryFile() as log:
+            cluster.log_file = log
+            log.write(b"tm1 | LOGGRID_SPLIT_DONE 2\ntm2 | LOGGRID_SPLIT_DONE 2\n"
+                      b"unrelated log\ntm2 | LOGGRID_SPLIT_DONE 1")
+            log.flush()
+            self.assertEqual(cluster.progress(), 1)
+            log.write(b"5\n")
+            log.flush()
+            self.assertEqual(cluster.progress(), 2)
+            self.assertEqual(cluster.completed, {2, 15})
+            log.write(b"LOGGRID_SPLIT_DONE 20\n")
+            log.flush()
+            with self.assertRaisesRegex(RuntimeError, "outside"):
+                cluster.progress()
 
 
 class MonitorTest(unittest.TestCase):
@@ -122,11 +158,13 @@ class MonitorTest(unittest.TestCase):
     def simulate(self, timeline, threshold, ending_attempt):
         """Replay a sequence of REST job snapshots and return the outcome and mock cluster.
 
-        Each job status request advances the timeline. The threshold is in milliseconds and
+        Each job status request advances the timeline. The threshold counts splits and
         ending_attempt controls the final attempt number. The outcome contains the duration,
         recovery flag and kill flag.
         """
         cluster = Mock()
+        cluster.total = 10
+        cluster.progress.side_effect = lambda: current.get("done", 5)
         phases = iter(timeline)
         current = None
 
@@ -156,11 +194,10 @@ class MonitorTest(unittest.TestCase):
     def test_uses_rest_duration_and_detects_retry(self):
         """Verify that a later attempt confirms recovery and Flink supplies the elapsed time.
 
-        The two samples at 8 ms represent crossing the threshold and checking the job again just
-        before stopping the worker.
+        Progress crosses the threshold while the REST duration stays unchanged.
         """
         running = {"state": "RUNNING", "vertices": [vertex()]}
-        result, cluster = self.simulate([dict(running, duration=4), dict(running, duration=8),
+        result, cluster = self.simulate([dict(running, duration=8, done=4), dict(running, duration=8, done=5),
                                          dict(running, duration=8),
                                          {"state": "FINISHED", "duration": 30}], 5, 1)
         self.assertEqual(result, (30, True, True))
@@ -181,6 +218,14 @@ class MonitorTest(unittest.TestCase):
             result, cluster = self.simulate(timeline, 5, 0)
             self.assertEqual(result, (8, False, False))
             cluster.kill.assert_not_called()
+
+    def test_elapsed_time_and_exhausted_input_cannot_trigger_a_kill(self):
+        """A slow job below threshold and a fully read input are both ineligible."""
+        running = {"state": "RUNNING", "vertices": [vertex()], "duration": 9000}
+        result, cluster = self.simulate([dict(running, done=4), dict(running, done=10),
+                                         {"state": "FINISHED", "duration": 9100}], 5, 0)
+        cluster.kill.assert_not_called()
+        self.assertEqual(result, (9100, False, False))
 
     def test_failed_job_is_not_a_time_result(self):
         """Require the monitor to raise when Flink reports a failed job."""
