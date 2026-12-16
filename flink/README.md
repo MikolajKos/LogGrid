@@ -128,9 +128,20 @@ still an actual failed result, not a bucket of successful timings. Heartbeat
 settings remain unchanged in #61. Keep the restart strategy fixed within each
 series and use separate files for different configurations.
 
-The runner does all baseline runs first. By default it schedules failures at
-25%, 50%, and 75% of their mean REST duration, **not** at measured percentages of
-CSV rows or splits. Once that time is reached it picks a TaskManager with a
+The runner executes two repetitions by default, with both baselines first.
+The plotter drops the first run as warm-up. With an explicit `--repeat 1`,
+the CSV still contains a baseline but the chart will omit it.
+
+The default failure thresholds are 25%, 50%, and 75% of the 5 MiB input splits.
+The benchmark passes `--report-splits` to the JAR in every run. When a reader
+exhausts a split, it prints its ID to the TaskManager log. The runner follows
+these logs and counts each ID once, even after retries. For 994 splits the
+thresholds are 249, 497 and 746. A completed read is a measure of input
+progress. LogGrid counts chunks confirmed by its master, so the two systems
+observe progress at slightly different stages. Neither measure implies that
+the completed work will survive a restart.
+
+Once the threshold is reached, the runner picks a TaskManager with a
 `RUNNING` subtask, preferring a Split Reader. The target must belong to the
 current benchmark Compose project. The run is `PASS` only if the selected
 subtask finishes on a later attempt and the statistics match the reference.
@@ -147,12 +158,16 @@ parallelism. For a four-way fault run, choose at least three TaskManagers with
 run is allowed with the empty `--kill-at` baseline option. Keep the parallelism,
 worker count, input and host fixed across the runs you want to compare.
 
-The header matches `bench/kill_worker.py` exactly. Flink leaves
-`killed_at_chunk`, `failed_chunks`, and `chunks` empty: a time estimate and
-Flink task attempts are not LogGrid chunk counters. `reclaimed` records 1
-only when the selected subtask finished on a later attempt, otherwise 0 when
-statistics were validated. The console records the planned and observed
-kill time. In the shared header, Flink reports configured task slots per
-TaskManager as `worker_threads`, not a count of JVM threads. Use one CSV per setup; the plotter drops each series' first row as
-warm-up and ignores non-PASS rows. Use its normal mode to draw baseline and
-failure scenarios, and its `--compare` mode only for comparing baselines.
+The header matches `bench/kill_worker.py`. The `killed_at_chunk` field gives
+the last observed read count before requesting the kill, e.g. `502/994`.
+Log delivery, polling and Docker commands can introduce some overshoot.
+If the input has already been exhausted, the runner skips the kill and
+marks the fault run invalid. Use a larger dataset for very short jobs.
+
+For validated results, `chunks` gives the completed input size in splits.
+`failed_chunks` stays empty because Flink retries tasks rather than reporting
+failed chunks. A value of 1 in `reclaimed` indicates a successful retry of
+the selected subtask. The `worker_threads` column records configured slots
+per TaskManager. Use separate files for each setup. The plotter accepts
+equivalent CPU limits such as 2 and 2.0. Use its normal mode for scenarios
+from one system and `--compare` for baselines from matching setups.
