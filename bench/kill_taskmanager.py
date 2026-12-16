@@ -336,7 +336,7 @@ def main():
     parser.add_argument("--jar", type=Path, default=FLINK / "job/target/flink-job-1.0.0-SNAPSHOT.jar")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--parallelism", type=int, default=2)
-    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--repeat", type=int, default=2)
     parser.add_argument("--kill-at", type=float, nargs="*", default=[0.25, 0.5, 0.75],
                         help="fractions of the mean baseline REST duration; empty for baseline only")
     parser.add_argument("--restart", choices=["fixed-delay", "cluster-default"], default="fixed-delay",
@@ -362,7 +362,7 @@ def main():
     context = dict(commit=run(["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"]),
                    dataset=args.dataset.name, files=1,
                    size_mb=round(args.dataset.stat().st_size / 1024**2), workers=args.workers,
-                   worker_cpus=2, worker_threads=2, chunk_mb=5)
+                   worker_cpus=2.0, worker_threads=2, chunk_mb=5)
 
     def record(fraction, target=None):
         """Run one scenario, append its result and experiment metadata to CSV, and return the row."""

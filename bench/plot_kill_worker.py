@@ -123,7 +123,11 @@ def chunk_mb(row):
 
 
 def setup(row):
-    return tuple(chunk_mb(row) if k == "chunk_mb" else row.get(k, "") for k in SETUP_KEYS)
+    """Compare CPU limits numerically, including older CSVs that used integer spelling."""
+    values = {**row, "chunk_mb": chunk_mb(row)}
+    if values.get("worker_cpus"):
+        values["worker_cpus"] = float(values["worker_cpus"])
+    return tuple(values.get(k, "") for k in SETUP_KEYS)
 
 
 def load_compare(pairs):
