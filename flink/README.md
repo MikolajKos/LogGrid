@@ -58,7 +58,13 @@ The default heartbeat interval/timeout is 10 s/50 s. Use `--heartbeat short`
 for 1 s/8 s. RPC failures can trigger earlier detection. Run each heartbeat
 or failover variant (`--failover region` or `full`) in a separate series.
 
-A fault run needs a confirmed kill, unambiguous retries and a match against
+The runner waits for a complete reader list before killing a TaskManager.
+A retry before the kill or a missing, duplicate or unfinished reader in the
+final snapshot invalidates the run. With `region`, only the active readers
+on the killed worker must retry, exactly once. With `full`, every reader
+must retry exactly once and all retries contribute to the recovery metrics.
+
+A fault run needs a confirmed kill and a match against
 `<dataset>.ref.json` (generated if needed, or supplied via `--reference`).
 Non-PASS rows remain in the CSV and cause a nonzero exit. Check
 `<file>.csv.jsonl` for reader placement, target and observed times, and retries.
