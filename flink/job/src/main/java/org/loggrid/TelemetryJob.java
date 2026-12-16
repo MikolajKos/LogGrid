@@ -21,8 +21,9 @@ public class TelemetryJob {
 
     public static void main(String[] args) throws Exception {
         boolean control = args.length == 2 && args[1].equals("--file-source");
-        if ((args.length != 1 && !control) || args[0].isBlank() || args[0].startsWith("--")) {
-            throw new IllegalArgumentException("Usage: TelemetryJob <input> [--file-source]");
+        boolean reportSplits = args.length == 2 && args[1].equals("--report-splits");
+        if ((args.length != 1 && !control && !reportSplits) || args[0].isBlank() || args[0].startsWith("--")) {
+            throw new IllegalArgumentException("Usage: TelemetryJob <input> [--file-source | --report-splits]");
         }
         var env = StreamExecutionEnvironment.getExecutionEnvironment();
         env.setRuntimeMode(RuntimeExecutionMode.BATCH);
@@ -30,7 +31,7 @@ public class TelemetryJob {
         var lines = control
                 ? env.fromSource(FileSource.forRecordStreamFormat(new TextLineInputFormat(), input).build(),
                         WatermarkStrategy.noWatermarks(), "Telemetry CSV")
-                : env.createInput(new ChunkInputFormat(input), Types.STRING);
+                : env.createInput(new ChunkInputFormat(input, reportSplits), Types.STRING);
 
         //Aggregate locally so the client receives one summary per partition instead of every row.
         var partials = lines.fullWindowPartition().aggregate(new TelemetryAggregate());
@@ -45,8 +46,26 @@ public class TelemetryJob {
 
     // setNumSplits redistributes bytes evenly. LogGrid fixes every start offset at i * 5 MiB.
     static final class ChunkInputFormat extends TextInputFormat {
+        private final boolean reportSplits;
+
         ChunkInputFormat(Path input) {
+            this(input, false);
+        }
+
+        ChunkInputFormat(Path input, boolean reportSplits) {
             super(input);
+            this.reportSplits = reportSplits;
+        }
+
+        /** Report only exhausted splits. Cancellation can also close a partially read split. */
+        @Override
+        public void close() throws IOException {
+            var split = currentSplit;
+            boolean completed = reportSplits && split != null && reachedEnd();
+            super.close();
+            if (completed) {
+                System.out.println("LOGGRID_SPLIT_DONE " + split.getSplitNumber());
+            }
         }
 
         @Override
