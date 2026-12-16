@@ -1,6 +1,6 @@
 # Flink: local cluster for the comparison
 
-Apache Flink in Docker, used as the baseline in the LogGrid vs Flink comparison (step 5 in `PLAN_STYCZEN_2027.md`). The cluster has the same resources as the LogGrid setup in `bench/results/`: 2 Workers × 2 CPUs × 2 threads.
+Apache Flink in Docker, used as the baseline in the LogGrid vs Flink comparison (step 5 in `PLAN_STYCZEN_2027.md`). The standalone cluster has two TaskManagers with two CPU cores and two slots each. The [recovery benchmark](#taskmanager-recovery-benchmark-61) uses the same CPU limits and reserves extra scheduling slots for recovery.
 
 ## Setup
 
@@ -76,98 +76,114 @@ the job keeps counting and reports `"overflow":true` with both sums set to
 `null`. Exclude such runs from the benchmark. Compare the integer fields, including
 `sum_scaled`, with `python3 ../tools/reference/ref.py data/ch60x8.csv`.
 
-The main run uses Flink 2.3.1's legacy `TextInputFormat` because it can split
-one CSV across readers. The job sets byte ranges at exact 5 MiB intervals,
-matching LogGrid. Only the last range can be shorter. The reader finishes
-a line crossing a boundary so each record contributes once.
-For the benchmark CSV, check that the four **Split Reader** subtasks in the
-Web UI receive 993 full splits and one 192,456-byte tail (994 total). The single source task enumerates splits.
+The bounded Flink `FileSource` assigns one split per 5 MiB range in the input.
+The split enumerator uses the same offsets as the LogGrid Master. The bulk
+reader wraps `TextInputFormat` to finish records crossing a boundary and emits
+batches of at most 4096 lines. The benchmark file has 993 full splits and one
+192,456-byte tail. Each reader accumulates exact statistics locally. The CLI
+merges the partial aggregates and prints the final result.
 
 For a control run, put the same rows in eight separate files under
 `data/parts/`, splitting only between lines. Keep unrelated files out of that
-directory. The modern `FileSource` with `TextLineInputFormat` assigns whole files:
+directory. The control flag `--file-source` selects the whole-file `TextLineInputFormat`:
 
 ```bash
 docker compose exec -T jobmanager flink run -p 4 /tmp/job.jar /data/parts --file-source
 ```
 
-## Notes
-
-- In `BATCH` mode Flink chooses the parallelism of each operator from the input size (adaptive batch scheduler), and `parallelism.default` is only the upper limit. A small input such as the test job runs on 1 slot. The statistics commands above explicitly request parallelism 4.
-- Times measured on macOS (Docker Desktop) are not comparable with `bench/results/`. Comparison runs are done on the same Linux machine as the LogGrid measurements.
-
 ## TaskManager recovery benchmark (#61)
 
-Run from the repository root after building the TelemetryJob JAR and making
-`flink:2.3.1-java17` available locally. No Python dependencies beyond the
-standard library are needed.
+Run from the repository root with Docker Compose, Python 3.9+, Maven and a
+JDK that can target Java 17. The benchmark expects the image
+`flink:2.3.1-java17` locally. Each run starts and tears down its own Compose
+project on a random loopback REST port. The script never pulls an image.
+Use a fresh output filename for each series.
 
 ```bash
 mvn -f flink/job/pom.xml package
-python3 bench/kill_taskmanager.py --dataset flink/data/ch60x8.csv --kill-at --repeat 2
-python3 bench/kill_taskmanager.py --dataset flink/data/ch60x8.csv --repeat 3 \
-    --csv /tmp/flink-kill.csv
-python3 bench/plot_kill_worker.py /tmp/flink-kill.svg /tmp/flink-kill.csv
 python3 -m unittest discover -s bench/tests -v
+python3 bench/kill_taskmanager.py --dataset flink/data/ch60x8.csv --warmup 1 --repeat 2 --csv /tmp/flink.csv
+python3 bench/kill_taskmanager.py --dataset flink/data/ch60x8.csv --heartbeat short --warmup 1 --repeat 2 --csv /tmp/flink-short.csv
+python3 bench/plot_kill_worker.py /tmp/flink.svg /tmp/flink.csv --metric job_ms
 ```
 
-The runner reads the input with `tools/reference/ref.py` once per series and
-checks the six exact fields of each completed run (including the scaled integer
-sum). Overflow is a failed run. An attached CLI client supplies the JSON
-summary; the job duration comes from the JobManager REST API in milliseconds,
-not from the CLI, Docker startup, or the reference calculation. The CSV stores
-that duration in seconds, just like the LogGrid plotter expects.
+For baseline-only runs, pass `--kill-at` with no values. By default one
+warm-up is excluded, then two baseline runs determine the arithmetic mean
+of `job_ms`. The script repeats each failure scenario twice. At 25%, 50% and
+75% of that mean, the monitor checks REST for a running telemetry reader.
+The benchmark JobManager uses `web.refresh-interval: 50 ms` to avoid stale
+REST snapshots. The runner polls every 50 ms plus request latency. If no reader is
+ready it waits until one is running. The observed time can exceed the target.
+A finished job without a qualifying kill is INVALID. The split count before
+the kill is an approximate diagnostic from logs and does not trigger a kill.
 
-By default both baseline and fault runs use an explicit fixed-delay
-restart strategy (three allowed attempts, two-second delay) and full
-failover. Full failover rebuilds intermediate partitions instead of assuming
-the lost TaskManager can still serve them. The policy is supplied
-only to the isolated benchmark JobManager. `--restart cluster-default`
-leaves the image's strategy untouched; a failed recovery under that mode is
-still an actual failed result, not a bucket of successful timings. Heartbeat
-settings remain unchanged in #61. Keep the restart strategy fixed within each
-series and use separate files for different configurations.
+### Placement and recovery
 
-The runner executes two repetitions by default, with both baselines first.
-The plotter drops the first run as warm-up. With an explicit `--repeat 1`,
-the CSV still contains a baseline but the chart will omit it.
+Two TaskManagers each have a Docker limit of two CPUs. The source defaults
+to four readers and uses `taskmanager.load-balance.mode: SLOTS`. REST must
+show two source subtasks per worker before a successful fault run. A worker
+has four slots in this benchmark so the survivor can accommodate all four
+readers without increasing CPU capacity. A slot is a scheduling resource.
+The CSV column `worker_threads` denotes the initial readers per worker for
+Flink and the configured thread count for LogGrid. The adjacent
+`<file>.csv.jsonl` records actual placement, slot count, parallelism, settings,
+timing targets and retry evidence by run number.
 
-The default failure thresholds are 25%, 50%, and 75% of the 5 MiB input splits.
-The benchmark passes `--report-splits` to the JAR in every run. When a reader
-exhausts a split, it prints its ID to the TaskManager log. The runner follows
-these logs and counts each ID once, even after retries. For 994 splits the
-thresholds are 249, 497 and 746. A completed read is a measure of input
-progress. LogGrid counts chunks confirmed by its master, so the two systems
-observe progress at slightly different stages. Neither measure implies that
-the completed work will survive a restart.
+The default restart policy allows three retries with a fixed delay of 2 s.
+The default `--failover region` restarts affected regions in bounded batch
+mode without checkpoints. `--failover full` is a separate control experiment.
+`--restart cluster-default` leaves the image restart policy untouched.
+Unconfirmed, missing or ambiguous retries cannot produce a PASS.
 
-Once the threshold is reached, the runner picks a TaskManager with a
-`RUNNING` subtask, preferring a Split Reader. The target must belong to the
-current benchmark Compose project. The run is `PASS` only if the selected
-subtask finishes on a later attempt and the statistics match the reference.
-A finished job without a qualifying kill or retry is `INVALID`, not a fast
-recovery. An unsuccessful job or wrong statistics is `FAIL`. Bad or invalid
-scenarios give a nonzero exit status; completed rows stay in the CSV.
+| Heartbeat variant | Interval | Timeout | Consecutive failed RPC threshold |
+|---|---:|---:|---:|
+| `--heartbeat default` (Flink 2.3.1 defaults) | 10 s | 50 s | 2 |
+| `--heartbeat short` | 1 s | 8 s | 2 |
 
-Every scenario uses a fresh Compose project and a random loopback REST port.
-It starts only its JobManager and TaskManagers and tears down only that project.
-The default is two workers with two slots each and job parallelism 2, leaving
-two surviving slots after a kill. Baselines in a mixed series use the same
-parallelism. For a four-way fault run, choose at least three TaskManagers with
-`--workers 3 --parallelism 4` (different resources); a two-worker, four-way
-run is allowed with the empty `--kill-at` baseline option. Keep the parallelism,
-worker count, input and host fixed across the runs you want to compare.
+RPC or transport failures can be detected before a heartbeat times out.
+The restart delay starts after failure detection. Keep heartbeat settings
+and failover policy fixed within a series.
 
-The header matches `bench/kill_worker.py`. The `killed_at_chunk` field gives
-the last observed read count before requesting the kill, e.g. `502/994`.
-Log delivery, polling and Docker commands can introduce some overshoot.
-If the input has already been exhausted, the runner skips the kill and
-marks the fault run invalid. Use a larger dataset for very short jobs.
+### Shared measurements (#63)
 
-For validated results, `chunks` gives the completed input size in splits.
-`failed_chunks` stays empty because Flink retries tasks rather than reporting
-failed chunks. A value of 1 in `reclaimed` indicates a successful retry of
-the selected subtask. The `worker_threads` column records configured slots
-per TaskManager. Use separate files for each setup. The plotter accepts
-equivalent CPU limits such as 2 and 2.0. Use its normal mode for scenarios
-from one system and `--compare` for baselines from matching setups.
+The benchmark uses the current `bench/kill_worker.py` CSV writer and
+reference loader. Unless given `--reference`, the loader computes or reuses
+`<dataset>.ref.json`. Every completed job must match all six integer or
+nullable reference fields. Overflow and mismatched statistics are failures.
+Non-PASS runs remain in the file and cause a nonzero exit status.
+
+| Field | Flink measurement |
+|---|---|
+| `job_ms` | REST job end timestamp minus start timestamp |
+| `wall_ms` | Monotonic time from launching the attached CLI through completion, including REST verification and client overhead |
+| `throughput_mib_s` | Input MiB divided by job seconds for failure-free runs |
+| `overhead_ms` | Fault job time minus the mean measured baseline job time |
+| `t_kill_ms`, `kill_cmd_ms` | Epoch milliseconds just before Docker kill and monotonic command duration |
+| `detect_ms` | Kill to first matching exception history event for the lost TaskManager |
+| `resume_ms` | Kill to the first restarted reader entering RUNNING, using its end timestamp minus time in RUNNING |
+| `recover_ms` | Kill to the last affected reader finishing its retry |
+| `reclaimed` | Number of affected source subtasks confirmed retried. LogGrid counts individual tasks, so compare timings separately |
+| `failures`, `clock_drift_ms` | Confirmed worker losses and wall versus monotonic clock drift |
+| `killed_at_chunk`, `chunks` | Observed unique completed splits at the kill and expected total after validated completion. Flink has no direct `failed_chunks` equivalent |
+
+Detection, resume and recovery include command delivery time. Compare only
+on the same machine with synchronized host and Docker clocks. Discard runs
+with clock drift above the shared limit. Use `job_ms` for system comparisons
+and `wall_ms` as a client-side check.
+
+### Comparing the systems
+
+Run the following on the same host, with identical data and no competing
+workload. LogGrid mounts `/data/logs`. For the earlier Flink commands use
+`--dataset /data/logs/ch60x8.csv` on that host. Do not compare Mac timings
+to historical Linux results as a performance claim.
+
+```bash
+python3 bench/kill_worker.py --dataset ch60x8.csv --workers 2 --worker-cpus 2 --worker-threads 2 --chunk-mb 5 --warmup 1 --repeat 2 --csv /tmp/loggrid.csv
+python3 bench/plot_kill_worker.py /tmp/baseline.svg --metric job_ms --compare LogGrid=/tmp/loggrid.csv Flink=/tmp/flink.csv
+python3 bench/plot_kill_worker.py /tmp/half.svg --metric job_ms --kill-at 0.5 --compare LogGrid=/tmp/loggrid.csv Flink=/tmp/flink.csv
+```
+
+Use separate comparison charts for each threshold. Legacy chunk-triggered
+failure rows cannot be compared to time-triggered rows. CSV setup checks
+cannot verify file content, host identity or background load.
