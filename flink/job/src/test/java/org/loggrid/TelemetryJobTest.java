@@ -6,6 +6,8 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
 
@@ -56,6 +58,38 @@ public class TelemetryJobTest {
                 assertThat(splits[i].getLength()).isEqualTo(i == 2 ? 1 : chunk);
             }
         }
+    }
+
+    @Test
+    public void reportsOnlyExhaustedSplitsWhenEnabled() throws Exception {
+        var file = temp.newFile();
+        Files.writeString(file.toPath(), "a,b,c,1\na,b,c,2\n");
+        var output = new ByteArrayOutputStream();
+        var previous = System.out;
+        try (var capture = new PrintStream(output)) {
+            System.setOut(capture);
+            for (boolean report : new boolean[]{false, true}) {
+                var format = new TelemetryJob.ChunkInputFormat(new Path(file.toURI()), report);
+                format.configure(new Configuration());
+                var split = format.createInputSplits(1)[0];
+                format.open(split);
+                format.nextRecord("");
+                format.close();
+                assertThat(output.size()).isZero();
+
+                format.open(split);
+                while (!format.reachedEnd()) {
+                    format.nextRecord("");
+                }
+                format.close();
+                if (!report) {
+                    assertThat(output.size()).isZero();
+                }
+            }
+        } finally {
+            System.setOut(previous);
+        }
+        assertThat(output.toString().trim()).isEqualTo("LOGGRID_SPLIT_DONE 0");
     }
 
     private TelemetryJob.Stats read(String text) throws Exception {
