@@ -250,6 +250,9 @@ class MonitorTest(unittest.TestCase):
         history = {"exceptionHistory": {"entries": errors}}
         self.assertEqual(bench.recovery_metrics(history, before, after, 100),
                          dict(failures=1, reclaimed=2, detect_ms=12, resume_ms=20, recover_ms=39))
+        # Duplicate evidence for reader zero cannot account for reader one.
+        self.assertIsNone(bench.recovery_metrics(history, before, [after[0]] * 2, 100))
+        self.assertIsNone(bench.recovery_metrics(history, [before[0]] * 2, after, 100))
         self.assertIsNone(bench.recovery_metrics(history, before, after[:1], 100))
         self.assertIsNone(bench.recovery_metrics({"exceptionHistory": {"entries": []}},
                                                  before, after, 100))

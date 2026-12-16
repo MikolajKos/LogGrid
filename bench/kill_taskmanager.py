@@ -292,11 +292,13 @@ def recovery_metrics(history, before, after, kill_ms):
                 if event["timestamp"] >= kill_ms and
                 (event.get("taskManagerId") == victim or victim in event.get("stacktrace", ""))]
     attempts = {t["subtask"]: t["attempt"] for t in before}
-    retries = [t for t in after if t["subtask"] in attempts and t["status"] == "FINISHED"
-               and t["attempt"] > attempts[t["subtask"]]]
-    if not detected or len(retries) != len(attempts):
+    retries = [t for t in after if t["subtask"] in attempts]
+    if not detected or len(attempts) != len(before):
         return None
-    if any(t["attempt"] != attempts[t["subtask"]] + 1 for t in retries):
+    if Counter(t["subtask"] for t in retries) != Counter(attempts.keys()):
+        return None
+    if any(t["status"] != "FINISHED" or t["attempt"] != attempts[t["subtask"]] + 1
+           for t in retries):
         return None
     running = [t["status-duration"]["RUNNING"] for t in retries]
     if min(running) < 0:
