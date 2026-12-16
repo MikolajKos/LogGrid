@@ -311,6 +311,68 @@ def recovery_metrics(history, before, after, kill_ms):
                 resume_ms=resume - kill_ms, recover_ms=recover - kill_ms)
 
 
+def finish_job(cluster, path, job, lost, threshold_ms):
+    """Validate final REST timings, reader placement and any expected retries."""
+    if job["state"] != "FINISHED":
+        raise RuntimeError(f"Flink job ended in {job['state']}")
+    duration = job["end-time"] - job["start-time"]
+    if duration <= 0 or job["start-time"] < 0:
+        raise RuntimeError("invalid REST job timestamps")
+    row = cluster.timing
+    row.update(job_ms=duration, failures=0)
+    cluster.observations.update(job_start_ms=job["start-time"], job_end_ms=job["end-time"])
+    if lost:
+        row["clock_drift_ms"] = round(((time.time() - cluster.kill_wall)
+                                       - (time.monotonic() - cluster.kill_mono)) * 1000, 1)
+    final = source_tasks(cluster, path, job)
+    if not lost:
+        cluster.placement = dict(Counter(t["taskmanager-id"] for t in final))
+    if not cluster.placement or sorted(cluster.placement.values()) != [
+            cluster.parallelism // cluster.workers] * cluster.workers:
+        return "INVALID (unexpected source placement)"
+    if lost:
+        history = cluster.get(path + "/exceptions")
+        cluster.observations.update(
+            victim=lost[0]["taskmanager-id"],
+            lost=[t["subtask"] for t in lost],
+            attempts=[(t["subtask"], t["attempt"]) for t in final],
+            exceptions=[(e["timestamp"], e.get("taskManagerId"), e.get("exceptionName"))
+                        for e in history["exceptionHistory"]["entries"]])
+        metrics = recovery_metrics(history, lost, final, row["t_kill_ms"])
+        if not metrics:
+            return "INVALID (missing or ambiguous failure and retry evidence)"
+        row.update(metrics)
+        if abs(row["clock_drift_ms"]) > MAX_CLOCK_DRIFT_MS:
+            return "INVALID (system clock drift)"
+    elif threshold_ms is not None:
+        return "INVALID (finished before kill of a running reader)"
+    elif any(t["attempt"] for t in final):
+        return "INVALID (unexpected retry during baseline)"
+    return "PASS"
+
+
+def poll_readers(cluster, path, job, threshold_ms):
+    """Track placement and return the active readers lost in a confirmed kill."""
+    lost = []
+    due = threshold_ms is not None and job["duration"] >= threshold_ms
+    if threshold_ms is not None and not due:
+        cluster.progress()
+    if due or not cluster.placement:
+        tasks = source_tasks(cluster, path, job)
+        if len(tasks) == cluster.parallelism and all(t.get("taskmanager-id") for t in tasks):
+            cluster.placement = dict(Counter(t["taskmanager-id"] for t in tasks))
+        active = [t for t in tasks if t["status"] == "RUNNING" and t.get("taskmanager-id")]
+        if due and active and cluster.placement and cluster.get(path)["state"] == "RUNNING":
+            target = active[0]
+            victim = cluster.kill(target)
+            if victim:
+                cluster.observations.update(target_ms=threshold_ms, observed_ms=job["duration"])
+                lost = [t for t in active if t["taskmanager-id"] == target["taskmanager-id"]]
+                print(f"  killed {victim} at REST {job['duration']} ms "
+                      f"(target {threshold_ms:.1f} ms), splits {cluster.killed_at}", flush=True)
+    return lost
+
+
 def monitor(cluster, client, threshold_ms, timeout):
     """Poll job time and placement, then verify the affected attempts at completion.
 
@@ -333,60 +395,10 @@ def monitor(cluster, client, threshold_ms, timeout):
             path = "/jobs/" + jobs[0]["jid"]
         job = cluster.get(path)
         if job["state"] in TERMINAL:
-            if job["state"] != "FINISHED":
-                raise RuntimeError(f"Flink job ended in {job['state']}")
-            duration = job["end-time"] - job["start-time"]
-            if duration <= 0 or job["start-time"] < 0:
-                raise RuntimeError("invalid REST job timestamps")
-            row = cluster.timing
-            row.update(job_ms=duration, failures=0)
-            cluster.observations.update(job_start_ms=job["start-time"], job_end_ms=job["end-time"])
-            if lost:
-                row["clock_drift_ms"] = round(((time.time() - cluster.kill_wall)
-                                               - (time.monotonic() - cluster.kill_mono)) * 1000, 1)
-            final = source_tasks(cluster, path, job)
-            if not lost:
-                cluster.placement = dict(Counter(t["taskmanager-id"] for t in final))
-            if not cluster.placement or sorted(cluster.placement.values()) != [
-                    cluster.parallelism // cluster.workers] * cluster.workers:
-                return "INVALID (unexpected source placement)", deadline
-            if lost:
-                history = cluster.get(path + "/exceptions")
-                cluster.observations.update(
-                    victim=lost[0]["taskmanager-id"],
-                    lost=[t["subtask"] for t in lost],
-                    attempts=[(t["subtask"], t["attempt"]) for t in final],
-                    exceptions=[(e["timestamp"], e.get("taskManagerId"), e.get("exceptionName"))
-                                for e in history["exceptionHistory"]["entries"]])
-                metrics = recovery_metrics(history, lost, final, row["t_kill_ms"])
-                if not metrics:
-                    return "INVALID (missing or ambiguous failure and retry evidence)", deadline
-                row.update(metrics)
-                if abs(row["clock_drift_ms"]) > MAX_CLOCK_DRIFT_MS:
-                    return "INVALID (system clock drift)", deadline
-            elif threshold_ms is not None:
-                return "INVALID (finished before kill of a running reader)", deadline
-            elif any(t["attempt"] for t in final):
-                return "INVALID (unexpected retry during baseline)", deadline
-            return "PASS", deadline
+            return finish_job(cluster, path, job, lost, threshold_ms), deadline
 
         if not lost and job["state"] == "RUNNING":
-            due = threshold_ms is not None and job["duration"] >= threshold_ms
-            if threshold_ms is not None and not due:
-                cluster.progress()
-            if due or not cluster.placement:
-                tasks = source_tasks(cluster, path, job)
-                if len(tasks) == cluster.parallelism and all(t.get("taskmanager-id") for t in tasks):
-                    cluster.placement = dict(Counter(t["taskmanager-id"] for t in tasks))
-                active = [t for t in tasks if t["status"] == "RUNNING" and t.get("taskmanager-id")]
-                if due and active and cluster.placement and cluster.get(path)["state"] == "RUNNING":
-                    target = active[0]
-                    victim = cluster.kill(target)
-                    if victim:
-                        cluster.observations.update(target_ms=threshold_ms, observed_ms=job["duration"])
-                        lost = [t for t in active if t["taskmanager-id"] == target["taskmanager-id"]]
-                        print(f"  killed {victim} at REST {job['duration']} ms "
-                              f"(target {threshold_ms:.1f} ms), splits {cluster.killed_at}", flush=True)
+            lost = poll_readers(cluster, path, job, threshold_ms)
         time.sleep(0.05)
     raise RuntimeError(f"job did not finish in {timeout:g} s")
 
