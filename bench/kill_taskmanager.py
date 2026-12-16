@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -13,9 +14,11 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import Counter
+from itertools import count
 from pathlib import Path
 
-from kill_worker import REF_SCRIPT, REPO_ROOT, append_csv
+from kill_worker import CSV_FIELDS, MAX_CLOCK_DRIFT_MS, REPO_ROOT, append_csv, load_reference
 
 CHUNK_MB = 5
 FLINK = REPO_ROOT / "flink"
@@ -80,22 +83,6 @@ def validate_stats(actual, reference):
         raise RuntimeError(f"differs from ref.py: {', '.join(wrong)}")
 
 
-def live_subtasks(job, fetch_vertex):
-    """Yield active pieces of work and the operators they belong to.
-
-    Each pair contains a vertex ID and a subtask record identifying its TaskManager. Inspect
-    split readers first, then other operators. Skip subtasks that finished between the job
-    overview and the detailed REST request.
-    """
-    vertices = sorted(job["vertices"], key=lambda v: "Split Reader" not in v["name"])
-    for vertex in vertices:
-        if not vertex.get("tasks", {}).get("RUNNING", 0):
-            continue
-        for task in fetch_vertex(vertex["id"])["subtasks"]:
-            if task["status"] == "RUNNING" and task.get("taskmanager-id"):
-                yield vertex["id"], task
-
-
 def container_for(task, containers):
     """Find the Docker container running the selected Flink subtask.
 
@@ -124,13 +111,20 @@ class Cluster:
     and exposes its state. TaskManagers execute the work and are the only containers eligible
     for failure injection.
     """
-    def __init__(self, dataset, workers, restart):
+    def __init__(self, dataset, workers, restart, *, failover="region", heartbeat="default", parallelism=None):
         """Prepare the Compose command and environment without starting containers.
 
         Mount the dataset directory and choose the restart policy. The fixed-delay option allows
-        three retries with a two-second delay and restarts the entire job after a failure.
+        three retries with a two-second delay. Spare slots let the surviving workers run
+        the same source parallelism without increasing their CPU quotas.
         """
         self.workers = workers
+        self.parallelism = parallelism or workers * 2
+        self.slots = max(2, math.ceil(self.parallelism / max(workers - 1, 1)))
+        self.timing = {}
+        self.placement = {}
+        self.observations = {}
+        self.containers = None
         self.total = math.ceil(dataset.stat().st_size / (CHUNK_MB * 1024**2))
         self.completed = set()
         self.offset = 0
@@ -140,13 +134,21 @@ class Cluster:
         self.env = {**os.environ, "FLINK_DATA_DIR": str(dataset.parent),
                     "FLINK_REST_BIND": "127.0.0.1::8081"}
         self.env.pop("COMPOSE_PROFILES", None)
+        common = "taskmanager.load-balance.mode: SLOTS"
+        if heartbeat == "short":
+            common += "\nheartbeat.interval: 1000 ms\nheartbeat.timeout: 8000 ms"
+        self.env["FLINK_TM_SLOTS"] = str(self.slots)
+        self.env["FLINK_TASKMANAGER_EXTRA"] = common
         self.env["FLINK_JOBMANAGER_EXTRA"] = (
-            "restart-strategy.type: fixed-delay\n"
-            "restart-strategy.fixed-delay.attempts: 3\n"
-            "restart-strategy.fixed-delay.delay: 2 s\n"
-            "jobmanager.execution.failover-strategy: full"
-            if restart == "fixed-delay" else ""
+            common + "\nweb.refresh-interval: 50 ms"
+            + f"\njobmanager.execution.failover-strategy: {failover}"
         )
+        if restart == "fixed-delay":
+            self.env["FLINK_JOBMANAGER_EXTRA"] += (
+                "\nrestart-strategy.type: fixed-delay"
+                "\nrestart-strategy.fixed-delay.attempts: 3"
+                "\nrestart-strategy.fixed-delay.delay: 2 s"
+            )
         self.compose = ["docker", "compose", "--env-file", os.devnull, "-f",
                         str(FLINK / "docker-compose.yml"), "-p", "loggrid61-" + uuid.uuid4().hex[:12]]
 
@@ -154,7 +156,7 @@ class Cluster:
         """Start the requested workers and wait until Flink can schedule the job.
 
         Discover the local REST port assigned by Docker. Poll the JobManager until all workers
-        register and each contributes two available execution slots.
+        register and all configured slots become available.
         """
         run(self.compose + ["up", "-d", "--pull", "never", "--scale",
                             f"taskmanager={self.workers}", "jobmanager", "taskmanager"],
@@ -168,7 +170,8 @@ class Cluster:
             try:
                 overview = self.get("/overview")
                 if (overview["taskmanagers"] == self.workers
-                        and overview["slots-available"] == 2 * self.workers):
+                        and overview["slots-available"] == self.slots * self.workers):
+                    self.containers = self.inspect_workers()
                     return
             except (urllib.error.URLError, TimeoutError, ConnectionError):
                 pass
@@ -190,6 +193,7 @@ class Cluster:
         self.log_process = subprocess.Popen(
             self.compose + ["logs", "--follow", "--no-color", "taskmanager"],
             env=self.env, stdout=self.log_file)
+        self.submitted = time.monotonic()
         return subprocess.Popen(self.compose + [
             "exec", "-T", "jobmanager", "flink", "run", "-p", str(parallelism),
             "/tmp/benchmark.jar", f"/data/{dataset.name}", "--report-splits",
@@ -201,23 +205,25 @@ class Cluster:
         Read only complete lines from the live Compose log. A restarted reader may emit
         the same split ID again. Keep the log writer's file offset independent of ours.
         """
-        data = os.pread(self.log_file.fileno(), 1024 * 1024, self.offset)
-        lines = data[:data.rfind(b"\n") + 1]
-        self.offset += len(lines)
-        for marker in re.finditer(rb"LOGGRID_SPLIT_DONE (\d+)\r?$", lines, re.MULTILINE):
-            index = int(marker[1])
-            if index >= self.total:
-                raise RuntimeError("split ID outside the input file")
-            self.completed.add(index)
+        fd = self.log_file.fileno()
+        end = os.fstat(fd).st_size
+        while self.offset < end:
+            data = os.pread(fd, min(end - self.offset, 1024 * 1024), self.offset)
+            lines = data[:data.rfind(b"\n") + 1]
+            if not lines:
+                if self.offset + len(data) < end:
+                    raise RuntimeError("oversized TaskManager log line")
+                break
+            self.offset += len(lines)
+            for marker in re.finditer(rb"LOGGRID_SPLIT_DONE (\d+)\r?$", lines, re.MULTILINE):
+                index = int(marker[1])
+                if index >= self.total:
+                    raise RuntimeError("split ID outside the input file")
+                self.completed.add(index)
         return len(self.completed)
 
-    def kill(self, task):
-        """Stop the TaskManager hosting the selected subtask and return its short Docker ID.
-
-        Restrict candidates to running workers in this Compose project. Verify their labels
-        before matching the REST identity because unrelated Docker networks can reuse IP
-        addresses. Return None if the last split finished while identifying the container.
-        """
+    def inspect_workers(self):
+        """Cache only this project's running workers before the timed job starts."""
         ids = run(self.compose + ["ps", "-q", "--status", "running", "taskmanager"],
                   env=self.env).splitlines()
         if not ids:
@@ -227,12 +233,24 @@ class Cluster:
                or c["Config"]["Labels"].get("com.docker.compose.service") != "taskmanager"
                for c in containers):
             raise RuntimeError("refusing to kill a container outside the benchmark project")
-        victim = container_for(task, containers)
+        return containers
+
+    def kill(self, task):
+        """Stop the selected reader's worker and time the command separately.
+
+        Docker IDs are immutable and were checked against this Compose project. The split
+        count is a diagnostic snapshot only. Do not stop a worker after input exhaustion.
+        """
+        victim = container_for(task, self.containers or self.inspect_workers())
         done = self.progress()
         if done == self.total:
             return None
+        self.kill_wall = time.time()
+        self.kill_mono = time.monotonic()
         run(["docker", "kill", victim], env=self.env, timeout=10)
-        self.killed_at = f"{done}/{self.total}"
+        self.timing.update(t_kill_ms=int(self.kill_wall * 1000),
+                           kill_cmd_ms=round((time.monotonic() - self.kill_mono) * 1000))
+        self.killed_at = f"{done}/{self.total}" if self.log_process.poll() is None else "?"
         return victim[:12]
 
     def down(self):
@@ -252,23 +270,56 @@ class Cluster:
                 self.log_file.close()
 
 
-def monitor(cluster, client, threshold, timeout):
-    """Track one job and optionally interrupt a worker after threshold completed splits.
+def source_tasks(cluster, path, job):
+    """Read the bounded telemetry source only. The downstream sink is never a kill target."""
+    for vertex in job["vertices"]:
+        if "Telemetry CSV" in vertex["name"]:
+            return cluster.get(f"{path}/vertices/{vertex['id']}")["subtasks"]
+    return []
 
-    A threshold of None selects a baseline run. For a fault run, remember the operator, subtask
-    index and attempt number before checking whether a later attempt of that same subtask
-    finished successfully.
 
-    Return the REST duration in milliseconds, whether recovery was confirmed, whether a worker
-    was killed and the local deadline for the CLI client. Raise on timeout or an unsuccessful
-    terminal state.
+def recovery_metrics(history, before, after, kill_ms):
+    """Measure the first detection and the recovery of all readers lost on one worker.
+
+    A single failure can create several exception entries. Match the TaskManager identity
+    and use the earliest event after the signal. Flink's start-time includes deployment,
+    so subtract the final RUNNING duration from the finish timestamp for the actual start.
     """
-    # The local clock limits the wait. Flink supplies the measured job duration.
-    deadline = time.monotonic() + timeout
-    job_path = None
-    killed = None
+    victim = before[0]["taskmanager-id"]
+    entries = history["exceptionHistory"]["entries"]
+    events = [event for root in entries for event in [root, *root.get("concurrentExceptions", [])]]
+    detected = [event["timestamp"] for event in events
+                if event["timestamp"] >= kill_ms and
+                (event.get("taskManagerId") == victim or victim in event.get("stacktrace", ""))]
+    attempts = {t["subtask"]: t["attempt"] for t in before}
+    retries = [t for t in after if t["subtask"] in attempts and t["status"] == "FINISHED"
+               and t["attempt"] > attempts[t["subtask"]]]
+    if not detected or len(retries) != len(attempts):
+        return None
+    if any(t["attempt"] != attempts[t["subtask"]] + 1 for t in retries):
+        return None
+    running = [t["status-duration"]["RUNNING"] for t in retries]
+    if min(running) < 0:
+        return None
+    resume = min(t["end-time"] - span for t, span in zip(retries, running))
+    recover = max(t["end-time"] for t in retries)
+    if not min(detected) <= resume <= recover:
+        return None
+    return dict(failures=1, reclaimed=len(retries), detect_ms=min(detected) - kill_ms,
+                resume_ms=resume - kill_ms, recover_ms=recover - kill_ms)
+
+
+def monitor(cluster, client, threshold_ms, timeout):
+    """Poll job time and placement, then verify the affected attempts at completion.
+
+    The threshold is a fraction of mean failure-free job_ms, expressed in milliseconds.
+    A baseline has no threshold. The returned deadline also bounds the attached CLI.
+    """
+    deadline = cluster.submitted + timeout
+    path = None
+    lost = []
     while time.monotonic() < deadline:
-        if job_path is None:
+        if path is None:
             jobs = cluster.get("/jobs/overview")["jobs"]
             if len(jobs) > 1:
                 raise RuntimeError("multiple jobs in the isolated benchmark cluster")
@@ -277,64 +328,86 @@ def monitor(cluster, client, threshold, timeout):
                     raise RuntimeError("Flink client exited before submitting a visible job")
                 time.sleep(0.05)
                 continue
-            job_path = "/jobs/" + jobs[0]["jid"]
-        job = cluster.get(job_path)
+            path = "/jobs/" + jobs[0]["jid"]
+        job = cluster.get(path)
         if job["state"] in TERMINAL:
             if job["state"] != "FINISHED":
-                details = cluster.get(job_path + "/exceptions") if job["state"] == "FAILED" else {}
-                root = details.get("root-exception")
-                message = f": {root.splitlines()[0]}" if root else ""
-                raise RuntimeError(f"Flink job ended in {job['state']}{message}")
-            duration = job["duration"]
-            if type(duration) is not int or duration < 0:
-                raise RuntimeError("REST did not report a valid job duration")
-            if killed is not None:
-                vertex, index, attempt = killed
-                tasks = cluster.get(f"{job_path}/vertices/{vertex}")["subtasks"]
-                recovered = any(t["subtask"] == index and t["attempt"] > attempt
-                                and t["status"] == "FINISHED" for t in tasks)
-                return duration, recovered, True, deadline
-            return duration, False, False, deadline
-        if threshold is not None and killed is None and job["state"] == "RUNNING" \
-                and threshold <= cluster.progress() < cluster.total:
-            fetch = lambda vertex: cluster.get(f"{job_path}/vertices/{vertex}")
-            candidate = next(live_subtasks(job, fetch), None)
-            if candidate:
-                vertex, task = candidate
-                if cluster.get(job_path)["state"] == "RUNNING":
-                    victim = cluster.kill(task)
+                raise RuntimeError(f"Flink job ended in {job['state']}")
+            duration = job["end-time"] - job["start-time"]
+            if duration <= 0 or job["start-time"] < 0:
+                raise RuntimeError("invalid REST job timestamps")
+            row = cluster.timing
+            row.update(job_ms=duration, failures=0)
+            cluster.observations.update(job_start_ms=job["start-time"], job_end_ms=job["end-time"])
+            if lost:
+                row["clock_drift_ms"] = round(((time.time() - cluster.kill_wall)
+                                               - (time.monotonic() - cluster.kill_mono)) * 1000, 1)
+            final = source_tasks(cluster, path, job)
+            if not lost:
+                cluster.placement = dict(Counter(t["taskmanager-id"] for t in final))
+            if not cluster.placement or sorted(cluster.placement.values()) != [
+                    cluster.parallelism // cluster.workers] * cluster.workers:
+                return "INVALID (unexpected source placement)", deadline
+            if lost:
+                history = cluster.get(path + "/exceptions")
+                cluster.observations.update(
+                    victim=lost[0]["taskmanager-id"],
+                    lost=[t["subtask"] for t in lost],
+                    attempts=[(t["subtask"], t["attempt"]) for t in final],
+                    exceptions=[(e["timestamp"], e.get("taskManagerId"), e.get("exceptionName"))
+                                for e in history["exceptionHistory"]["entries"]])
+                metrics = recovery_metrics(history, lost, final, row["t_kill_ms"])
+                if not metrics:
+                    return "INVALID (missing or ambiguous failure and retry evidence)", deadline
+                row.update(metrics)
+                if abs(row["clock_drift_ms"]) > MAX_CLOCK_DRIFT_MS:
+                    return "INVALID (system clock drift)", deadline
+            elif threshold_ms is not None:
+                return "INVALID (finished before kill of a running reader)", deadline
+            elif any(t["attempt"] for t in final):
+                return "INVALID (unexpected retry during baseline)", deadline
+            return "PASS", deadline
+
+        if not lost and job["state"] == "RUNNING":
+            due = threshold_ms is not None and job["duration"] >= threshold_ms
+            if threshold_ms is not None and not due:
+                cluster.progress()
+            if due or not cluster.placement:
+                tasks = source_tasks(cluster, path, job)
+                if len(tasks) == cluster.parallelism and all(t.get("taskmanager-id") for t in tasks):
+                    cluster.placement = dict(Counter(t["taskmanager-id"] for t in tasks))
+                active = [t for t in tasks if t["status"] == "RUNNING" and t.get("taskmanager-id")]
+                if due and active and cluster.placement and cluster.get(path)["state"] == "RUNNING":
+                    target = active[0]
+                    victim = cluster.kill(target)
                     if victim:
-                        killed = vertex, task["subtask"], task["attempt"]
-                        print(f"  killed {victim} at {cluster.killed_at} splits "
-                              f"(target {threshold}), subtask={task['subtask']}, "
-                              f"attempt={task['attempt']}", flush=True)
+                        cluster.observations.update(target_ms=threshold_ms, observed_ms=job["duration"])
+                        lost = [t for t in active if t["taskmanager-id"] == target["taskmanager-id"]]
+                        print(f"  killed {victim} at REST {job['duration']} ms "
+                              f"(target {threshold_ms:.1f} ms), splits {cluster.killed_at}", flush=True)
         time.sleep(0.05)
     raise RuntimeError(f"job did not finish in {timeout:g} s")
 
 
-def scenario(args, reference, fraction):
-    """Run one isolated experiment and return its measurements as a CSV row.
-
-    Round the requested fraction up to a whole number of completed splits. Use REST for elapsed
-    time and the CLI summary for comparison with ref.py.
-
-    A correct fault run is INVALID if the job finished too early or no retry was confirmed.
-    Record execution and setup errors in the row and always attempt to tear down the cluster.
-    """
-    row = {"kill_at": fraction, "kill_count": int(fraction is not None),
-           "ref_count": reference["count"]}
-    cluster = Cluster(args.dataset, args.workers, args.restart)
+def scenario(args, reference, fraction, baseline_ms):
+    """Run one isolated job. Keep failed measurements and always tear down the cluster."""
+    cluster = Cluster(args.dataset, args.workers, args.restart, failover=args.failover,
+                      heartbeat=args.heartbeat, parallelism=args.parallelism)
+    row = cluster.timing
+    row.update(kill_at=fraction, kill_count=int(fraction is not None), ref_count=reference["count"])
     started = False
     try:
-        target = None if fraction is None else math.ceil(fraction * cluster.total)
+        threshold = None if fraction is None else fraction * baseline_ms
         cluster.start()
         with tempfile.TemporaryFile() as output:
             client = cluster.start_job(args.jar, args.dataset, args.parallelism, output)
             started = True
             try:
-                duration, recovered, killed, deadline = monitor(cluster, client, target, args.timeout)
-                row["time_s"] = duration / 1000
+                verdict, deadline = monitor(cluster, client, threshold, args.timeout)
                 client.wait(timeout=max(0.1, deadline - time.monotonic()))
+                row["wall_ms"] = round((time.monotonic() - cluster.submitted) * 1000)
+                if client.returncode:
+                    raise RuntimeError(f"Flink client exited with status {client.returncode}")
             except BaseException:
                 if client.poll() is None:
                     client.kill()
@@ -343,19 +416,15 @@ def scenario(args, reference, fraction):
                 output.seek(max(0, output.tell() - 3500))
                 print(output.read().decode(errors="replace").strip(), file=sys.stderr)
                 raise
-            if client.returncode:
-                raise RuntimeError(f"Flink client exited with status {client.returncode}")
             output.seek(0)
             actual = read_stats(output.read().decode(errors="replace"))
         row.update(count=actual["count"], errors=actual["errors"])
         validate_stats(actual, reference)
-        row["reclaimed"] = int(recovered)
-        row["chunks"] = f"{cluster.total}/{cluster.total}"
-        if fraction is None or recovered:
-            row["ok"] = "PASS"
-        else:
-            row["ok"] = ("INVALID (killed but no successful retry of selected subtask)" if killed
-                         else "INVALID (finished before kill of a running subtask)")
+        row.update(chunks=f"{cluster.total}/{cluster.total}", ok=verdict)
+        if fraction is None:
+            row["throughput_mib_s"] = round(args.dataset.stat().st_size / 1024**2 * 1000 / row["job_ms"], 1)
+        elif cluster.killed_at:
+            row["overhead_ms"] = round(row["job_ms"] - baseline_ms)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         row.update(error=str(error), ok=f"{'FAIL' if started else 'ERROR'} ({error})")
     finally:
@@ -364,68 +433,80 @@ def scenario(args, reference, fraction):
             cluster.down()
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             row.setdefault("error", str(error))
-            if row.get("ok", "").startswith(("PASS", "INVALID")):
-                row["ok"] = f"ERROR (teardown: {error})"
-            print(f"Teardown of {cluster.compose[-1]} failed: {error}", file=sys.stderr)
-    return row
+            row["ok"] = f"ERROR (teardown: {error})"
+    return row, dict(readers=cluster.placement, slots_per_worker=cluster.slots, **cluster.observations)
 
 
 def main():
-    """Plan a benchmark series and write each run to the shared LogGrid CSV format.
-
-    Compute the reference once, then run all baselines before injecting failures. A kill
-    fraction of 0.5 means at least half the input splits have been read. Exit unsuccessfully
-    if any run fails to pass.
-    """
+    """Run explicit warm-ups, measured baselines and time-triggered failure scenarios."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=FLINK / "data/ch60x8.csv")
     parser.add_argument("--jar", type=Path, default=FLINK / "job/target/flink-job-1.0.0-SNAPSHOT.jar")
+    parser.add_argument("--reference", type=Path, help="existing ref.py JSON for this dataset")
     parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--parallelism", type=int, default=2)
+    parser.add_argument("--parallelism", type=int, help="default: two readers per worker")
     parser.add_argument("--repeat", type=int, default=2)
+    parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--kill-at", type=float, nargs="*", default=[0.25, 0.5, 0.75],
-                        help="fractions of completed input splits; empty for baseline only")
-    parser.add_argument("--restart", choices=["fixed-delay", "cluster-default"], default="fixed-delay",
-                        help="restart policy for both baseline and kill runs (default: fixed-delay)")
-    parser.add_argument("--timeout", type=float, default=240, help="job/client timeout in seconds")
+                        help="fractions of mean failure-free job_ms; empty for baseline only")
+    parser.add_argument("--restart", choices=["fixed-delay", "cluster-default"], default="fixed-delay")
+    parser.add_argument("--failover", choices=["region", "full"], default="region")
+    parser.add_argument("--heartbeat", choices=["default", "short"], default="default")
+    parser.add_argument("--timeout", type=float, default=240)
     parser.add_argument("--csv", type=Path)
     args = parser.parse_args()
     args.dataset, args.jar = args.dataset.resolve(), args.jar.resolve()
+    if args.parallelism is None:
+        args.parallelism = args.workers * 2
     if not args.dataset.is_file() or not args.jar.is_file() or not args.dataset.stat().st_size:
         parser.error("--dataset must be a nonempty file and --jar must be a built TelemetryJob jar")
-    if min(args.repeat, args.workers, args.parallelism) < 1:
-        parser.error("--repeat, --workers and --parallelism must be positive")
+    if min(args.repeat, args.workers, args.parallelism) < 1 or args.warmup < 0:
+        parser.error("repeat, workers and parallelism must be positive and warmup nonnegative")
+    if args.parallelism % args.workers:
+        parser.error("parallelism must divide evenly across workers")
+    if args.kill_at and args.workers < 2:
+        parser.error("a failure run needs at least two workers")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive and finite")
-    if any(not 0 < fraction < 1 for fraction in args.kill_at):
-        parser.error("--kill-at values must lie strictly between 0 and 1")
-    if args.parallelism > 2 * (args.workers - bool(args.kill_at)):
-        parser.error("not enough slots at this parallelism (after one TaskManager is lost in kill mode)")
+    if any(not 0 <= f < 1 for f in args.kill_at):
+        parser.error("--kill-at values must lie in [0, 1)")
     csv_path = args.csv or (REPO_ROOT / "bench/results" /
                             f"kill_taskmanager_{datetime.datetime.now():%Y%m%d-%H%M%S-%f}.csv")
-    print(f"Reference: computing ref.py for {args.dataset}", flush=True)
-    reference = json.loads(run([sys.executable, str(REF_SCRIPT), str(args.dataset)], timeout=None))
+    metadata = csv_path.with_suffix(csv_path.suffix + ".jsonl")
+    if csv_path.exists() or metadata.exists():
+        parser.error("choose a new CSV path for each series")
+    reference = load_reference(str(args.dataset), args.reference)
+    size = args.dataset.stat().st_size / 1024**2
     context = dict(commit=run(["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"]),
-                   dataset=args.dataset.name, files=1,
-                   size_mb=round(args.dataset.stat().st_size / 1024**2), workers=args.workers,
-                   worker_cpus=2.0, worker_threads=2, chunk_mb=CHUNK_MB)
+                   system="flink", dataset=args.dataset.name, files=1, size_mb=round(size),
+                   workers=args.workers, worker_cpus=2.0, worker_threads=args.parallelism // args.workers,
+                   chunk_mb=CHUNK_MB)
+    print(f"Results: {csv_path} (workers={args.workers}, p={args.parallelism}, "
+          f"restart={args.restart}, failover={args.failover}, heartbeat={args.heartbeat})", flush=True)
 
-    def record(fraction):
-        """Run one scenario, append its result and experiment metadata to CSV, and return the row."""
-        row = scenario(args, reference, fraction)
-        append_csv(csv_path, {**context, **row,
-                            "timestamp": datetime.datetime.now().isoformat(timespec="seconds")})
-        print(f"{'baseline' if fraction is None else f'kill at {fraction:.0%}'}: "
-              f"{row['ok']}; {row.get('time_s', '-')} s", flush=True)
+    def record(fraction=None, baseline_ms=None, warmup=False):
+        """Write one LogGrid row plus the run's actual placement outside the shared schema."""
+        row, observed = scenario(args, reference, fraction, baseline_ms)
+        row.update(context, run=next(numbers), warmup=int(warmup),
+                   timestamp=datetime.datetime.now().isoformat(timespec="seconds"))
+        if row.keys() - set(CSV_FIELDS):
+            raise RuntimeError(f"unrecognized CSV columns: {row.keys() - set(CSV_FIELDS)}")
+        append_csv(csv_path, row)
+        with metadata.open("a") as stream:
+            print(json.dumps(dict(run=row["run"], parallelism=args.parallelism, **observed,
+                                  restart=args.restart, failover=args.failover,
+                                  heartbeat=args.heartbeat, rest_refresh_ms=50, baseline_job_ms=baseline_ms)), file=stream)
+        print(f"run {row['run']} {row['ok']} job_ms={row.get('job_ms')} "
+              f"wall_ms={row.get('wall_ms')} readers={list(observed['readers'].values())}", flush=True)
         return row
 
-    print(f"Results: {csv_path} (workers={args.workers}, p={args.parallelism}, restart={args.restart})",
-          flush=True)
-    baseline = [record(None) for _ in range(args.repeat)]
-    if not all(row["ok"] == "PASS" for row in baseline):
+    numbers = count(1)
+    warmups = [record(warmup=True) for _ in range(args.warmup)]
+    baseline = [record() for _ in range(args.repeat)]
+    if not all(row["ok"] == "PASS" for row in warmups + baseline):
         raise SystemExit(1)
-    faults = [record(fraction)
-              for _ in range(args.repeat) for fraction in args.kill_at]
+    mean_ms = statistics.mean(row["job_ms"] for row in baseline)
+    faults = [record(fraction, mean_ms) for _ in range(args.repeat) for fraction in args.kill_at]
     if not all(row["ok"] == "PASS" for row in faults):
         raise SystemExit(1)
 
