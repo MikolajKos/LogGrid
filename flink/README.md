@@ -104,3 +104,37 @@ have these Flink-specific meanings. Recovery times start just before Docker kill
 | `recover_ms` | Time to last affected reader finishing its retry |
 | `worker_threads` | Initial readers per worker |
 | `reclaimed` | Retried source subtasks in Flink. LogGrid counts reclaimed tasks |
+
+## Heartbeat comparison (#62)
+
+The [study](../bench/heartbeat_study.py) alternates LogGrid, Flink with
+default heartbeats and Flink with shorter heartbeats. Every run creates
+a fresh cluster. Run only on an idle host with local Docker, port 8080
+available, and synchronized host and Docker clocks. The study deliberately
+kills a worker in its own Compose project for each fault run. Both Flink
+profiles use the restart policy of the kill runner above: fixed delay 0 s
+and a discarded warm-up job in each fresh cluster.
+
+The [probe](../bench/check_heartbeat.py) starts both Flink configurations
+without submitting a job. It checks REST settings, reads the generated
+configuration with the Flink classes in each container and checks the
+CPU quotas. It needs `javac` and the standard Maven cache populated by the
+JAR build above.
+
+```bash
+docker pull flink:2.3.1-java17  # only if missing
+docker compose -p loggrid build master-node worker
+python3 bench/check_heartbeat.py
+python3 -m unittest discover -s bench/tests
+python3 tools/reference/ref.py flink/data/ch60x8.csv > /tmp/heartbeat-ref.json
+python3 bench/heartbeat_study.py --dataset flink/data/ch60x8.csv --reference /tmp/heartbeat-ref.json --out /tmp/heartbeat-runs
+python3 bench/analyze_heartbeat.py /tmp/heartbeat-runs
+```
+
+Choose a **new output directory** for each experiment. Use the same
+`--repeat` on both scripts (default 10, minimum 2 for analysis). If using
+a different Compose project for the build, pass its name as `--images`.
+The [study Compose file](../bench/heartbeat.compose.yml) uses the prebuilt
+images, mounts the dataset directory read-only and binds the LogGrid API
+to loopback. Keep the two Flink CSVs separate, as the shared CSV schema
+does not encode heartbeat settings.
