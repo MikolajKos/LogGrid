@@ -77,7 +77,8 @@ def warm_rows(path):
 
 
 def load_runs(paths):
-    """Times per scenario, the first PASS row for the subtitle, and the count of skipped non-PASS runs.
+    """Times per scenario, the first PASS row for the subtitle, the count of skipped non-PASS runs
+    and what the kill percentages are a share of (None without kill runs).
 
     Exits if kill runs come from both file formats, since their kill_at means different things.
     """
@@ -98,7 +99,10 @@ def load_runs(paths):
     if len(kill_formats) > 1:
         sys.exit("kill runs from old and new files cannot share a chart: kill_at is a share of "
                  "the chunks in the old ones and of the job time in the new ones")
-    return times, meta, skipped
+    kill_unit = None
+    if kill_formats:
+        kill_unit = "mean failure-free job time" if kill_formats.pop() else "chunks done"
+    return times, meta, skipped, kill_unit
 
 
 # Settings that must match across --compare files, so a bar differs only by the code
@@ -279,13 +283,10 @@ def main():
         scenario = ""
         kill_unit = None
     else:
-        kill_unit = None
-        times, meta, skipped = load_runs(args.files)
+        times, meta, skipped, kill_unit = load_runs(args.files)
         columns = [(label, times[key], "") for key, label in SCENARIOS]
         title = "Processing time with a Worker failure (kill -9)"
         scenario = f"commit {meta['commit']}, " if meta else ""
-        if meta and any(times[key] for key, _ in SCENARIOS if key):
-            kill_unit = "mean failure-free job time" if has_new_columns(meta) else "chunks done"
     if meta is None:
         sys.exit("no PASS runs in the given files")
     with open(args.out, "w") as f:

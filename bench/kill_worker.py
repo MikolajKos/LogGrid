@@ -25,8 +25,9 @@ detect_ms, resume_ms and recover_ms include the time Docker needs to deliver the
 signal, so read them together with kill_cmd_ms.
 
 Verdicts: PASS, FAIL (statistics differ from the reference, hung session or the
-master failed after the search started), INVALID (the kill did not test recovery
-or the system clock jumped) and ERROR (the cluster could not be started, so the
+master failed after the search started), INVALID (the run did not test its scenario:
+no recovery, a late kill, a worker lost for another reason or a system clock jump)
+and ERROR (the cluster could not be started, so the
 run tested nothing).
 
 Usage (from the repository root):
@@ -79,6 +80,14 @@ COMPARED_FIELDS = [
 # moves against the monotonic clock by more than this during a kill run, they are wrong
 MAX_CLOCK_DRIFT_MS = 5
 
+# A kill later than its planned moment by more than this share of the mean failure-free
+# job time tests another scenario than the one in kill_at
+MAX_KILL_DELAY = 0.05
+
+# The master shows Done a moment before it records the end of the session, so metrics
+# missing from a Done answer are read again for at most this long
+METRICS_GRACE_S = 1.0
+
 
 class SessionHung(Exception):
     """The search did not reach Done before the deadline."""
@@ -96,8 +105,8 @@ def post_json(url, data):
         return json.loads(resp.read())
 
 
-def get_json(url):
-    with urllib.request.urlopen(url, timeout=5) as resp:
+def get_json(url, timeout_s=5):
+    with urllib.request.urlopen(url, timeout=timeout_s) as resp:
         return json.loads(resp.read())
 
 
@@ -125,14 +134,14 @@ def wait_for_master(url, timeout_s):
     raise ClusterNotReady("Master not ready")
 
 
-def get_status(url):
+def get_status(url, timeout_s=5):
     """Reads the session status, or returns None if this one request was too slow.
 
     A slow reply is not a failure: the next poll tries again. A refused
     connection or an HTTP error means the master is broken and is raised.
     """
     try:
-        return get_json(url)
+        return get_json(url, timeout_s)
     except TimeoutError:            # urlopen read timeout (socket.timeout)
         return None
     except urllib.error.URLError as e:
@@ -141,15 +150,29 @@ def get_status(url):
         raise
 
 
+def metrics_complete(metrics):
+    """True if the session time and the resume time of every failure are recorded."""
+    return (metrics["durationMs"] is not None
+            and all(f["resumedAtMs"] is not None for f in metrics["failures"]))
+
+
 def wait_for_done(search_id, url_base, timeout_s):
+    """Returns the status of the finished session and the monotonic time Done was first seen.
+
+    If the metrics are still incomplete after METRICS_GRACE_S, they are returned as they are
+    and verdict() decides.
+    """
     deadline = time.monotonic() + timeout_s
     url = f"{url_base.rstrip('/')}/{search_id}"
+    done_at = None
 
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline or done_at is not None:
         answer = get_status(url)
         if answer is not None and answer["state"] == "Done":
-            return answer
-        time.sleep(0.05)
+            done_at = done_at or time.monotonic()
+            if metrics_complete(answer["metrics"]) or time.monotonic() - done_at > METRICS_GRACE_S:
+                return answer, done_at
+        time.sleep(0.05 if done_at is None else 0.005)
 
     raise SessionHung(f"session not Done after {timeout_s:.0f} s")
 
@@ -314,20 +337,23 @@ def run_scenario(dataset, kill_at, baseline_job_ms, reference, timeout_s, build,
 
         kill_mono = None
         if kill_at is not None:
-            time.sleep(max(0.0, start + kill_at * baseline_job_ms / 1000 - time.monotonic()))
-            status = get_status(f"{MASTER}/api/status/{search_id}")
+            planned = start + kill_at * baseline_job_ms / 1000
+            time.sleep(max(0.0, planned - time.monotonic()))
+            # Short timeout: a slow answer must not move the kill
+            status = get_status(f"{MASTER}/api/status/{search_id}", timeout_s=0.2)
             # A session already Done is not killed: the run tests nothing and is INVALID
             if status is None or status["state"] != "Done":
                 result["killed_at_chunk"] = (f"{status['chunksDone']}/{status['chunksTotal']}"
                                              if status else "?")
                 kill_wall, kill_mono = time.time(), time.monotonic()
+                result["kill_too_late"] = kill_mono - planned > MAX_KILL_DELAY * baseline_job_ms / 1000
                 run(["docker", "kill"] + victims)  # SIGKILL by default
                 result["t_kill_ms"] = int(kill_wall * 1000)
                 result["kill_cmd_ms"] = round((time.monotonic() - kill_mono) * 1000)
 
         remaining = timeout_s - (time.monotonic() - start)
-        status = wait_for_done(search_id, f"{MASTER}/api/status", remaining)
-        result["wall_ms"] = round((time.monotonic() - start) * 1000)
+        status, done_at = wait_for_done(search_id, f"{MASTER}/api/status", remaining)
+        result["wall_ms"] = round((done_at - start) * 1000)
         result["chunks"] = f"{status['chunksDone']}/{status['chunksTotal']}"
 
         metrics = status["metrics"]
@@ -380,6 +406,10 @@ def verdict(r):
         return f"FAIL (differs from reference: {', '.join(r['mismatch'])})"
     if r["job_ms"] is None:
         return "FAIL (the master reported no session time)"
+    if r["failures"] > r["kill_count"]:
+        # A worker lost for another reason slows the run and mixes into the failure times
+        return (f"INVALID ({r['failures']} lost workers with tasks, "
+                f"but the script killed {r['kill_count'] if r['killed_at_chunk'] else 0})")
     if r["kill_at"] is None:
         return "PASS"
     if r["killed_at_chunk"] is None:
@@ -389,8 +419,12 @@ def verdict(r):
         return f"INVALID (only {r['failures']} of {r['kill_count']} killed workers had tasks)"
     if r["recover_ms"] is None:
         return "FAIL (session Done, but the master did not report the recovery)"
-    if abs(r["clock_drift_ms"]) > MAX_CLOCK_DRIFT_MS or r["detect_ms"] < 0:
+    if abs(r["clock_drift_ms"]) > MAX_CLOCK_DRIFT_MS:
         return f"INVALID (system clock moved by {r['clock_drift_ms']} ms during the run)"
+    if r["detect_ms"] < 0:
+        return "INVALID (a worker was lost before the kill)"
+    if r["kill_too_late"]:
+        return f"INVALID (kill later than planned by over {MAX_KILL_DELAY:.0%} of the mean job time)"
     return "PASS"
 
 
