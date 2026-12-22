@@ -58,12 +58,36 @@ python3 bench/plot_kill_worker.py /tmp/flink.svg /tmp/flink.csv --metric job_ms
    leaves the victim down. Flink retries affected regions without checkpoints
    up to three times, with no added delay after detection (`--restart-delay 0`).
 
-For a cold JVM reference, repeat the command with `--cold` and a new CSV.
+For a cold JVM reference, repeat the command with `--cold-jvm` and a new CSV.
 For the delayed variant, use `--restart-delay 2` in a separate series.
 The delay takes nonnegative integer seconds and only applies to fixed-delay
 restarts. The existing `--warmup N` option adds N discarded runs on separate
 clusters (default 0). It is independent of the per-cluster warm-up.
-The JSONL sidecar records the cold flag, delay and any warm-up job ID.
+The JSONL sidecar records both cold flags, the delay, the JVM budget and any
+warm-up job ID.
+
+#### RAM limit
+
+`--worker-mem 4g` caps each TaskManager container, without swap, like the same
+option of `kill_worker.py`. The runner checks with `docker inspect` that Docker
+applied the limit before each run and gives the run an ERROR otherwise. The CSV
+column `worker_mem_mb` holds the limit in MiB and is empty without one. In the
+standalone cluster, set `FLINK_TM_MEM=4g`.
+
+The JVM must stay below the limit, or Docker kills it. The runner therefore sets
+`taskmanager.memory.process.size` to 7/8 of the limit (3584m for `4g`).
+`--tm-process-mem 1728m` sets it separately, with or without a limit. Without
+both options Flink keeps the image default of 1728m. The CSV does not hold this
+value, only the sidecar (`tm_process_mib`), so keep each budget in its own file.
+Flink 2.3.1 does not start below 984 MiB, so the smallest limit is about
+1.1 GiB, or `--worker-mem 1g --tm-process-mem 984m`.
+
+#### Reading from disk
+
+`--cold` removes the dataset from the page cache right before the timed job,
+after the JVM warm-up, so the job reads it from disk. If more than 1 MiB is
+left in memory, the run is an ERROR. The `cold` column is 1 for such runs.
+Linux only. Until 22 December 2026 `--cold` meant what `--cold-jvm` means now.
 
 The default heartbeat interval/timeout is 10 s/50 s. Use `--heartbeat short`
 for 1 s/8 s. RPC failures can trigger earlier detection. Run each heartbeat
@@ -137,5 +161,6 @@ Choose a **new output directory** for each experiment. Use the same
 a different Compose project for the build, pass its name as `--images`.
 The [study Compose file](../bench/heartbeat.compose.yml) uses the prebuilt
 images, mounts the dataset directory read-only and binds the LogGrid API
-to loopback. Keep the two Flink CSVs separate, as the shared CSV schema
+to loopback. `--worker-mem 4g` gives the LogGrid Workers and the TaskManagers
+the same RAM limit, and `--tm-process-mem` sets the JVM budget as above. Keep the two Flink CSVs separate, as the shared CSV schema
 does not encode heartbeat settings.

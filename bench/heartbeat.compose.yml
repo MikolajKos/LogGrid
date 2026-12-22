@@ -18,6 +18,8 @@ services:
     depends_on: [master-node]
     tty: true
     cpus: 2
+    mem_limit: ${LOGGRID_WORKER_MEM:-0}
+    memswap_limit: ${LOGGRID_WORKER_MEM:-0}
     environment:
       LOGGRID_WORKER_THREADS: "2"
     volumes:

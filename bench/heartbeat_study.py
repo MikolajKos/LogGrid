@@ -37,7 +37,8 @@ def measure(args, reference, variant, fraction, baseline):
         return flink.scenario(args, reference, fraction, baseline)
 
     row = loggrid.run_scenario(args.dataset.name, fraction, baseline, reference,
-                               args.timeout, build=False, workers=2, kill_count=1)
+                               args.timeout, build=False, workers=2, kill_count=1,
+                               worker_mem_mib=args.worker_mem_mib)
     if fraction is None and row.get("job_ms"):
         row["throughput_mib_s"] = round(args.dataset.stat().st_size / 1024**2 * 1000 / row["job_ms"], 1)
     return row, {}
@@ -58,11 +59,14 @@ def study(args, reference):
                        size_mb=round(args.dataset.stat().st_size / 1024**2),
                        run=counts[variant], warmup=int(block == 0), workers=2,
                        worker_cpus=2.0, worker_threads=2, chunk_mb=5,
+                       worker_mem_mb=args.worker_mem_mib or "",
                        timestamp=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
             loggrid.append_csv(args.out / f"{variant}.csv", row)
             with (args.out / "observations.jsonl").open("a") as stream:
                 print(json.dumps(dict(variant=variant, run=row["run"], block=block,
-                                      attempt=attempt, baseline_job_ms=baseline, **details)), file=stream)
+                                      attempt=attempt, baseline_job_ms=baseline,
+                                      tm_process_mib=None if variant == "loggrid" else args.tm_process_mib,
+                                      **details)), file=stream)
             print(sum(counts.values()), variant, block, fraction, row["ok"], row.get("job_ms"), flush=True)
             if row["ok"] == "PASS":
                 if block and fraction is None:
@@ -80,7 +84,9 @@ def main():
     parser.add_argument("--images", default="loggrid", help="Compose project used to build the LogGrid images")
     parser.add_argument("--repeat", type=int, default=10)
     parser.add_argument("--jar", type=Path, default=flink.FLINK / "job/target/flink-job-1.0.0-SNAPSHOT.jar")
+    flink.add_memory_options(parser)
     args = parser.parse_args()
+    flink.resolve_memory(parser, args)
     args.dataset, args.jar = args.dataset.resolve(), args.jar.resolve()
     if args.repeat < 1 or not args.dataset.is_file() or not args.dataset.stat().st_size or not args.jar.is_file():
         parser.error("need positive repetitions, a nonempty CSV and a built job JAR")
@@ -88,9 +94,10 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     args.workers, args.parallelism, args.timeout = 2, 4, 240
     args.restart, args.failover = "fixed-delay", "region"
-    args.restart_delay, args.cold = RESTART_DELAY_S, False
+    args.restart_delay, args.cold, args.cold_jvm = RESTART_DELAY_S, False, False
     os.environ.update(COMPOSE_FILE=str(Path(__file__).resolve().with_name("heartbeat.compose.yml")),
                       COMPOSE_PROJECT_NAME="loggrid62-" + uuid.uuid4().hex[:12],
+                      LOGGRID_WORKER_MEM=f"{args.worker_mem_mib}m",
                       STUDY_INPUT=str(args.dataset.parent), STUDY_IMAGES=args.images)
     study(args, reference)
 
