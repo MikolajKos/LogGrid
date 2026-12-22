@@ -1,0 +1,24 @@
+# Prebuilt images from docker compose -p <prefix> build, isolated per study.
+services:
+  master-node:
+    image: ${STUDY_IMAGES:?}-master-node:latest
+    pull_policy: never
+    ports:
+      - "127.0.0.1:8080:8080"
+    tty: true
+    environment:
+      LOGGRID_CHUNK_MB: "5"
+      LOGGRID_INPUT_DIR: /app/data
+      LOGGRID_OUTPUT_DIR: /data/loggrid
+    volumes:
+      - ${STUDY_INPUT:?}:/app/data:ro
+  worker:
+    image: ${STUDY_IMAGES:?}-worker:latest
+    pull_policy: never
+    depends_on: [master-node]
+    tty: true
+    cpus: 2
+    environment:
+      LOGGRID_WORKER_THREADS: "2"
+    volumes:
+      - ${STUDY_INPUT:?}:/app/data:ro
