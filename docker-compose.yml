@@ -34,6 +34,11 @@ services:
     tty: true # -it option
     # CPU limit per worker, e.g. LOGGRID_WORKER_CPUS=2; 0 means no limit
     cpus: ${LOGGRID_WORKER_CPUS:-0}
+    # RAM limit per worker, e.g. LOGGRID_WORKER_MEM=4g; 0 means no limit. It covers the
+    # process and the page cache of the files the worker reads. memswap_limit is RAM plus
+    # swap, so the same value leaves no swap
+    mem_limit: ${LOGGRID_WORKER_MEM:-0}
+    memswap_limit: ${LOGGRID_WORKER_MEM:-0}
     environment:
       # Passed only when set on the host; otherwise the Worker uses its own defaults
       - LOGGRID_MASTER_HOST
