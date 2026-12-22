@@ -255,6 +255,37 @@ class MonitorTest(unittest.TestCase):
                 cluster.start_job(args, None, REF)
             process.assert_not_called()
 
+    def run_scenario(self, start_job, fraction=None, t_kill_ms=None):
+        """Run scenario() with a job that starts at 1000 ms and a 1000 ms baseline."""
+        cluster = Mock(timing={}, observations={"job_start_ms": 1000}, placement={}, slots=4,
+                       total=10, killed_at=None, submitted=time.monotonic())
+        cluster.start_job.side_effect = start_job
+
+        def monitor(*_):
+            cluster.timing.update(job_ms=1200, t_kill_ms=t_kill_ms)
+            return "PASS", time.monotonic() + 3
+
+        args = Mock(dataset=Path(__file__), timeout=3)
+        with patch.object(bench, "Cluster", return_value=cluster), \
+                patch.object(bench, "monitor", side_effect=monitor), \
+                patch.object(bench, "read_stats", return_value=REF):
+            return bench.scenario(args, REF, fraction, 1000)[0]["ok"]
+
+    def test_late_kill_is_invalid(self):
+        """A kill planned at 1500 ms may come at most 5% of the 1000 ms baseline later."""
+        client = Mock(returncode=0)
+        for t_kill_ms, expected in [(1500, "PASS"), (1550, "PASS"), (1551, "INVALID (kill later")]:
+            with self.subTest(t_kill_ms=t_kill_ms):
+                verdict = self.run_scenario(lambda *_: client, .5, t_kill_ms)
+                self.assertTrue(verdict.startswith(expected), verdict)
+
+    def test_wrong_warmup_result_fails_but_broken_start_is_an_error(self):
+        def wrong_result(*_):
+            bench.validate_stats(dict(REF, count=0), REF)
+
+        self.assertTrue(self.run_scenario(wrong_result).startswith("FAIL (differs from ref.py: count"))
+        self.assertTrue(self.run_scenario(RuntimeError("no slots")).startswith("ERROR (no slots"))
+
     def test_unrelated_jobs_still_rejected(self):
         cluster = Mock(submitted=time.monotonic(), observations={"warmup_jid": "warm"})
         cluster.get.return_value = {"jobs": [{"jid": jid} for jid in ("timed", "warm", "extra")]}
@@ -453,10 +484,11 @@ class CsvCompatibilityTest(unittest.TestCase):
             path = Path(temp_dir, "result.csv")
             for verdict, fraction in [("PASS", None), ("INVALID", .5), ("PASS", .33)]:
                 append_csv(path, {"wall_ms": 4000, "kill_at": fraction, "ok": verdict})
-            times, _, skipped = load_runs([path])
+            times, _, skipped, kill_unit = load_runs([path])
             self.assertEqual(times[""], [4])
             self.assertEqual(times["0.33"], [4])
             self.assertEqual(skipped, 1)
+            self.assertEqual(kill_unit, "mean failure-free job time")
 
 
 if __name__ == "__main__":

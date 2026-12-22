@@ -18,12 +18,17 @@ from collections import Counter
 from itertools import count
 from pathlib import Path
 
-from kill_worker import CSV_FIELDS, MAX_CLOCK_DRIFT_MS, REPO_ROOT, append_csv, load_reference
+from kill_worker import (CSV_FIELDS, MAX_CLOCK_DRIFT_MS, MAX_KILL_DELAY, REPO_ROOT, append_csv,
+                         load_reference)
 
 CHUNK_MB = 5
 FLINK = REPO_ROOT / "flink"
 TERMINAL = {"FINISHED", "FAILED", "CANCELED", "SUSPENDED"}
 STATS = ("count", "errors", "scale", "sum_scaled", "min_scaled", "max_scaled")
+
+
+class WrongResult(RuntimeError):
+    """The job finished, but its statistics overflowed or differ from ref.py."""
 
 
 def run(argv, *, env=None, timeout=30):
@@ -72,15 +77,15 @@ def read_stats(output):
 def validate_stats(actual, reference):
     """Check the Flink result against the statistics computed by ref.py.
 
-    Compare both types and values to preserve fixed-point precision. Raise RuntimeError on
+    Compare both types and values to preserve fixed-point precision. Raise WrongResult on
     overflow or a mismatch, even if Python would consider an integer and a float equal.
     """
     if actual.get("overflow", False):
-        raise RuntimeError("sum overflow")
+        raise WrongResult("sum overflow")
     wrong = [field for field in STATS if
              type(actual[field]) is not type(reference[field]) or actual[field] != reference[field]]
     if wrong:
-        raise RuntimeError(f"differs from ref.py: {', '.join(wrong)}")
+        raise WrongResult(f"differs from ref.py: {', '.join(wrong)}")
 
 
 def container_for(task, containers):
@@ -432,6 +437,12 @@ def monitor(cluster, client, threshold_ms, timeout):
     raise RuntimeError(f"job did not finish in {timeout:g} s")
 
 
+def kill_too_late(cluster, threshold_ms, baseline_ms):
+    """Compare the actual kill with its planned moment, using the same limit as kill_worker.py."""
+    planned = cluster.observations["job_start_ms"] + threshold_ms
+    return cluster.timing["t_kill_ms"] - planned > MAX_KILL_DELAY * baseline_ms
+
+
 def scenario(args, reference, fraction, baseline_ms):
     """Run one measurement, retaining cold/2 s for callers predating the CLI options."""
     cluster = Cluster(args.dataset, args.workers, args.restart, failover=args.failover,
@@ -464,13 +475,16 @@ def scenario(args, reference, fraction, baseline_ms):
             actual = read_stats(output.read().decode(errors="replace"))
         row.update(count=actual["count"], errors=actual["errors"])
         validate_stats(actual, reference)
+        if verdict == "PASS" and threshold is not None and kill_too_late(cluster, threshold, baseline_ms):
+            verdict = f"INVALID (kill later than planned by over {MAX_KILL_DELAY:.0%} of the mean job time)"
         row.update(chunks=f"{cluster.total}/{cluster.total}", ok=verdict)
         if fraction is None:
             row["throughput_mib_s"] = round(args.dataset.stat().st_size / 1024**2 * 1000 / row["job_ms"], 1)
         elif cluster.killed_at:
             row["overhead_ms"] = round(row["job_ms"] - baseline_ms)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
-        row.update(error=str(error), ok=f"{'FAIL' if started else 'ERROR'} ({error})")
+        failed = started or isinstance(error, WrongResult)
+        row.update(error=str(error), ok=f"{'FAIL' if failed else 'ERROR'} ({error})")
     finally:
         row["killed_at_chunk"] = cluster.killed_at
         try:

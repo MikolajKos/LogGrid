@@ -51,7 +51,8 @@ python3 bench/plot_kill_worker.py /tmp/flink.svg /tmp/flink.csv --metric job_ms
    (`--repeat 2`). Pass `--kill-at` without values to stop here.
 2. **Kill one TaskManager** at 25%, 50% or 75% of mean `job_ms`, twice per
    threshold. REST polling and waiting for an active reader can delay the kill.
-   Completed splits are diagnostic only.
+   A kill more than 5% of mean `job_ms` late makes the run INVALID, as in
+   `kill_worker.py`. Completed splits are diagnostic only.
 3. **Verify recovery.** Readers must start 2+2. Each worker has four benchmark
    slots so the survivor can run all four readers on its two CPUs. Docker
    leaves the victim down. Flink retries affected regions without checkpoints
