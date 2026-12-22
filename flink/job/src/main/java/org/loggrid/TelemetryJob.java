@@ -3,36 +3,48 @@ package org.loggrid;
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.functions.AggregateFunction;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.file.src.FileSource;
+import org.apache.flink.connector.file.src.FileSourceSplit;
+import org.apache.flink.connector.file.src.reader.BulkFormat;
 import org.apache.flink.connector.file.src.reader.TextLineInputFormat;
+import org.apache.flink.connector.file.src.util.ArrayResultIterator;
+import org.apache.flink.connector.file.src.util.CheckpointedPosition;
 import org.apache.flink.core.fs.FileInputSplit;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.legacy.io.TextInputFormat;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collection;
 
 public class TelemetryJob {
     private static final long SPLIT_BYTES = 5L * 1024 * 1024;
     private static final long SCALE = 10_000_000_000L;
-    //The parser limits the magnitude to Long.MAX_VALUE, so Long.MIN_VALUE always signals an error.
+    // The parser limits the magnitude to Long.MAX_VALUE, so Long.MIN_VALUE always signals an error.
     private static final long INVALID = Long.MIN_VALUE;
 
     public static void main(String[] args) throws Exception {
         boolean control = args.length == 2 && args[1].equals("--file-source");
-        if ((args.length != 1 && !control) || args[0].isBlank() || args[0].startsWith("--")) {
-            throw new IllegalArgumentException("Usage: TelemetryJob <input> [--file-source]");
+        boolean reportSplits = args.length == 2 && args[1].equals("--report-splits");
+        if ((args.length != 1 && !control && !reportSplits) || args[0].isBlank() || args[0].startsWith("--")) {
+            throw new IllegalArgumentException("Usage: TelemetryJob <input> [--file-source | --report-splits]");
         }
         var env = StreamExecutionEnvironment.getExecutionEnvironment();
         env.setRuntimeMode(RuntimeExecutionMode.BATCH);
         var input = new Path(args[0]);
-        var lines = control
-                ? env.fromSource(FileSource.forRecordStreamFormat(new TextLineInputFormat(), input).build(),
-                        WatermarkStrategy.noWatermarks(), "Telemetry CSV")
-                : env.createInput(new ChunkInputFormat(input), Types.STRING);
+        var source = control
+                ? FileSource.forRecordStreamFormat(new TextLineInputFormat(), input).build()
+                : FileSource.forBulkFileFormat(new ChunkFormat(reportSplits), input)
+                        .setFileEnumerator(() -> TelemetryJob::enumerateChunks)
+                        .processStaticFileSet().build();
+        var lines = env.fromSource(source, WatermarkStrategy.noWatermarks(), "Telemetry CSV")
+                .setParallelism(env.getParallelism());
 
-        //Aggregate locally so the client receives one summary per partition instead of every row.
+        // Aggregate locally so the client receives one summary per partition instead of every row.
         var partials = lines.fullWindowPartition().aggregate(new TelemetryAggregate());
         var total = new Stats();
         try (var results = partials.executeAndCollect("LogGrid telemetry statistics")) {
@@ -43,10 +55,91 @@ public class TelemetryJob {
         System.out.println(total.toJson());
     }
 
+    /** Give the bounded FileSource the same byte ranges as the LogGrid master. */
+    static Collection<FileSourceSplit> enumerateChunks(Path[] inputs, int parallelism) throws IOException {
+        if (inputs.length != 1) throw new IOException("Expected one CSV file");
+        var path = inputs[0];
+        var file = path.getFileSystem().getFileStatus(path);
+        var chunks = new ArrayList<FileSourceSplit>();
+        for (var split : new ChunkInputFormat(path).createInputSplits(parallelism)) {
+            chunks.add(new FileSourceSplit(Integer.toString(split.getSplitNumber()), file.getPath(),
+                    split.getStart(), split.getLength(), file.getModificationTime(), file.getLen()));
+        }
+        return chunks;
+    }
+
+    /** Adapt the line reader to FileSource without buffering a whole split or cutting a CSV row. */
+    static final class ChunkFormat implements BulkFormat<String, FileSourceSplit> {
+        private final boolean report;
+
+        ChunkFormat(boolean report) { this.report = report; }
+
+        @Override
+        public boolean isSplittable() { return true; }
+
+        @Override
+        public TypeInformation<String> getProducedType() { return Types.STRING; }
+
+        @Override
+        public Reader<String> createReader(Configuration config, FileSourceSplit split) throws IOException {
+            var input = new ChunkInputFormat(split.path(), report);
+            input.configure(config);
+            input.open(new FileInputSplit(Integer.parseInt(split.splitId()), split.path(),
+                    split.offset(), split.length(), split.hostnames()));
+            return new Reader<>() {
+                long emitted;
+
+                @Override
+                public RecordIterator<String> readBatch() throws IOException {
+                    if (input.reachedEnd()) return null;
+                    var batch = new String[4096];
+                    int size = 0;
+                    while (size < batch.length && !input.reachedEnd()) {
+                        var line = input.nextRecord("");
+                        if (line != null) batch[size++] = line;
+                    }
+                    if (size == 0) return null;
+                    var records = new ArrayResultIterator<String>();
+                    records.set(batch, size, CheckpointedPosition.NO_OFFSET, emitted);
+                    emitted += size;
+                    return records;
+                }
+
+                @Override
+                public void close() throws IOException { input.close(); }
+            };
+        }
+
+        /** Batch retries replay entire splits. Never silently replay a partial checkpoint. */
+        @Override
+        public Reader<String> restoreReader(Configuration config, FileSourceSplit split) throws IOException {
+            if (split.getReaderPosition().isPresent()) throw new IOException("Batch input has no checkpoints");
+            return createReader(config, split);
+        }
+    }
+
     // setNumSplits redistributes bytes evenly. LogGrid fixes every start offset at i * 5 MiB.
     static final class ChunkInputFormat extends TextInputFormat {
+        private final boolean reportSplits;
+
         ChunkInputFormat(Path input) {
+            this(input, false);
+        }
+
+        ChunkInputFormat(Path input, boolean reportSplits) {
             super(input);
+            this.reportSplits = reportSplits;
+        }
+
+        /** Report only exhausted splits. Cancellation can also close a partially read split. */
+        @Override
+        public void close() throws IOException {
+            var split = currentSplit;
+            boolean completed = reportSplits && split != null && reachedEnd();
+            super.close();
+            if (completed) {
+                System.out.println("LOGGRID_SPLIT_DONE " + split.getSplitNumber());
+            }
         }
 
         @Override

@@ -205,7 +205,17 @@ With `--worker-cpus`, the script sets the Worker thread count to the CPU limit r
 
 Run it from the repository root. `--dataset` is a file, or a directory of `*.csv` files without subdirectories, under `/data/logs`. The reference is read from `--reference`, or from `<dataset>.ref.json` next to the data; if that file is missing, older than the data or in an old format, `ref.py` is run and its output saved there. On a fast machine without a CPU limit, a 600 MB dataset is analyzed in under a second, so a Worker often finishes its tasks before `docker kill` takes effect and the run is INVALID; use `--worker-cpus` or a larger dataset for kill runs. These runs measure one local machine; timings are for relative comparisons.
 
-`bench/plot_kill_worker.py` draws the mean session time ± standard deviation per scenario from one or more result CSV files (`python3 bench/plot_kill_worker.py out.svg results.csv ...`), leaving out the warm-up runs (in older files the first run of each series). It reads both CSV formats, but kill runs from an old and a new file cannot share a chart. With `--compare "label=file.csv" ...` it draws one bar per file instead, from runs without a failure.
+`bench/plot_kill_worker.py` draws the mean ± standard deviation for each scenario.
+It defaults to client time (`wall_ms`, or legacy `time_s`). Use `--metric job_ms`
+for engine time on current CSV files. The plotter excludes warm-ups and
+non-PASS runs. For different systems, use `--compare "label=file.csv" ...`
+to keep the series separate. This selects the baseline unless you add
+`--kill-at 0.5` (or another time fraction) to compare single-worker failures.
+Legacy chunk-based failures cannot share that comparison.
+
+See the [Flink benchmark](flink/README.md#taskmanager-recovery-benchmark-61)
+for the matching FileSource job, worker settings, heartbeat variants and
+side-by-side chart commands.
 
 ### Results
 
@@ -383,6 +393,7 @@ A session without chunks (an empty directory or only empty files) is `Done` at o
 ├── CMakeLists.txt
 ├── bench
 │   ├── kill_worker.py               # Benchmark and kill -9 check against the reference program
+│   ├── kill_taskmanager.py          # Flink recovery benchmark with the shared CSV schema
 │   ├── plot_kill_worker.py          # Chart of session times from result CSV files
 │   ├── plot_profile.py              # Chart of a profile_chunk perf profile by component
 │   ├── profile_chunk.cpp            # Single-threaded chunk processor run for profiling (links LogGridWorker)
