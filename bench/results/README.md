@@ -10,6 +10,7 @@ Each experiment has its own directory. A row in a CSV file is one run of `bench/
 | [`2026-12-02_block-reader`](2026-12-02_block-reader/) | Reading a chunk in 64 KiB blocks instead of `std::getline` per line | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | session without a failure 2.37 s → 1.46 s (about 1.6×); single thread in a Release build 6.68 s → 4.6 s per pass (about 1.45×); buffer size 16 KiB–1 MiB makes no measurable difference |
 | [`2026-12-08_engine-time`](2026-12-08_engine-time/) | Session time measured by the Master (`engine_ms`) next to the client time (`time_s`) | telemetry statistics, `ch60x8.csv` (4965 MB), compared with the reference | client 1.429 s ± 0.021 s, Master 1.403 s ± 0.019 s; the client adds 27 ms on average (7–48 ms), the 50 ms polling step |
 | [`2026-12-15_failure-metrics`](2026-12-15_failure-metrics/) | Cost of losing one of two Workers, and the detection, resume and recovery times reported by the Master | telemetry statistics, `ch60x8.csv` (4965 MiB), compared with the reference | session 1.411 s without a failure; a kill at 25/50/75% of that time adds 0.92/0.61/0.27 s; from detection to the last reclaimed task 6–12 ms |
+| [`2026-12-22_worker-memory`](2026-12-22_worker-memory/) | Effect of a 4 GB RAM limit per Worker (`--worker-mem 4g`) | telemetry statistics, `ch60x8.csv` (4965 MiB), compared with the reference | no measurable effect with a warm page cache: 1.413 s without and 1.402 s with the limit; a kill at 50% adds 0.58 s and 0.61 s |
 
 ## 2026-11-10_kill-regex
 
@@ -120,3 +121,18 @@ Failure-free throughput: 3520 ± 42 MiB/s.
 - Every kill took back 2 tasks, one per thread of the lost Worker. The Master sent the first one again 0–4 ms after the detection, and the last one was completed 6–12 ms after it. Both are close to the 1 ms resolution of the timestamps.
 - `detect_ms` starts right before `docker kill`, so it contains the time Docker needs to kill the container and is an upper bound for the detection by LogGrid. It falls into two groups, 18–24 ms and 51–66 ms; the cause was not examined.
 - These results cover a killed process on one machine, where the kernel closes the TCP connection at once. A lost machine or network would be detected differently and was not tested.
+
+## 2026-12-22_worker-memory
+
+Same setup as `2026-12-15_failure-metrics` (`ch60x8.csv`, 2 Workers × 2 CPUs × 2 threads, Linux desktop, warm page cache), once without a RAM limit and once with `--worker-mem 4g` (4096 MiB per Worker, no swap). Commit `04df032`. All 62 runs are PASS. Warm-up runs are left out below.
+
+| File | RAM limit | Runs | `job_ms` without a failure | `overhead_ms`, kill at 50% |
+|---|---|---|---|---|
+| `no_limit.csv` | none | 5 warm-up, 10 without a failure, 10 kills | 1413 ± 15 | 583 ± 28 |
+| `mem_4g.csv` | 4096 MiB | 5 warm-up, 10 without a failure, 10 kills | 1402 ± 18 | 853 ± 829 (median 602) |
+| `mem_4g_kills2.csv` | 4096 MiB | 2 warm-up, 10 kills, baseline 1402 ms from `mem_4g.csv` | – | 605 ± 35 |
+
+- With a warm page cache the limit has no measurable effect. In this series the file is in the page cache from earlier runs, and those pages are not counted in the limit of the new containers, so the limit only bounds the Worker process. In a separate short run, not saved here, the peak memory of a Worker was about 5 MiB in warm runs and about 2.5 GB in a run that read its half of the file from disk, almost all of it page cache.
+- In run 20 of `mem_4g.csv` the whole run started slowly: at the planned kill moment only 74 of 994 chunks were done (about 490 in the other runs), `docker kill` took 1130 ms (about 160 ms otherwise) and `job_ms` was 4612. The kill was on time, so the run is PASS. The cause was not found. `mem_4g_kills2.csv` repeats the 10 kills with the limit and has no such run, so the median is the better summary of `mem_4g.csv`.
+- The first attempt at `no_limit.csv`, with one warm-up run, was discarded: the warm-up runs went 9.2 → 3.1 → 2.5 s and only reached 1.4 s after about eight runs, because the page cache was full of other data from earlier Flink runs and image builds. The kept series has 5 warm-up runs (6.4 → 1.8 → 1.4 s). One warm-up run is not always enough.
+- `plot_kill_worker.py --compare` refuses these files, because they differ in `worker_mem_mb`. That is intended: `--compare` attributes the difference to the code, not to the setup.
