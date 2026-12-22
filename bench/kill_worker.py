@@ -12,6 +12,11 @@ the mean), then per number of workers --repeat runs without a failure, then
 --repeat runs for every kill point. The kill runs come last because both the kill
 moment and overhead_ms need the mean failure-free job_ms.
 
+With --cold the dataset is removed from the page cache right before every run,
+warm-up runs included, so every run reads it from disk. This stands for data larger
+than the RAM. The script checks that nothing of the dataset is left in the page cache
+and gives the run an ERROR otherwise.
+
 Times, as defined together with the Flink side in issue #63 (integers, ms):
     job_ms       session time measured by the master (metrics.durationMs)
     wall_ms      POST to Done seen by this script; a sanity check of job_ms
@@ -35,6 +40,7 @@ Usage (from the repository root):
     python3 bench/kill_worker.py --dataset ch60.csv --kill-at --repeat 5   # timing runs only
     python3 bench/kill_worker.py --dataset ch60.csv --workers 2 4 --kill-count 1 --worker-cpus 2
     python3 bench/kill_worker.py --dataset ch60.csv --worker-cpus 2 --worker-mem 4g  # RAM limit
+    python3 bench/kill_worker.py --dataset ch60.csv --worker-cpus 2 --cold   # read from disk
     python3 bench/kill_worker.py --dataset ch60.csv --reference ch60.ref.json
     python3 bench/kill_worker.py --dataset ch60.csv --kill-at --chunk-mb 16   # 16 MiB chunks
     python3 bench/kill_worker.py --dataset ch60.csv --no-baseline --baseline-job-ms 1403
@@ -49,9 +55,11 @@ Results go to bench/results/kill_worker_<date>-<time>.csv, one file per series
 
 import argparse
 import csv
+import ctypes
 import datetime
 import json
 import math
+import mmap
 import os
 import statistics
 import subprocess
@@ -84,6 +92,9 @@ MAX_CLOCK_DRIFT_MS = 5
 # A kill later than its planned moment by more than this share of the mean failure-free
 # job time tests another scenario than the one in kill_at
 MAX_KILL_DELAY = 0.05
+
+# With --cold, a run starts only if at most this much of the dataset is still in the page cache
+MAX_COLD_CACHED_MB = 1
 
 # The master shows Done a moment before it records the end of the session, so metrics
 # missing from a Done answer are read again for at most this long
@@ -317,6 +328,63 @@ def check_worker_memory(names, limit_mib):
                                   f"{swap} B, expected {expected} B for both")
 
 
+def _libc():
+    """libc with the argument types of mmap, munmap and mincore set, for cached_bytes()."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_long]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    return libc
+
+
+def cached_bytes(path):
+    """How many bytes of the file are in the page cache (Linux only).
+
+    Maps the file without reading it and asks the kernel with mincore() which pages are
+    resident. The page cache is shared by the whole machine, so this also counts pages
+    that other containers read.
+    """
+    size = os.path.getsize(path)
+    if size == 0:
+        return 0
+    libc = _libc()
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+        if addr is None or addr == ctypes.c_void_p(-1).value:
+            raise OSError(ctypes.get_errno(), f"mmap of {path} failed")
+        try:
+            pages = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+            vec = (ctypes.c_ubyte * pages)()
+            if libc.mincore(ctypes.c_void_p(addr), size, vec) != 0:
+                raise OSError(ctypes.get_errno(), f"mincore of {path} failed")
+            return sum(b & 1 for b in vec) * mmap.PAGESIZE
+        finally:
+            libc.munmap(ctypes.c_void_p(addr), size)
+    finally:
+        os.close(fd)
+
+
+def evict_from_page_cache(paths):
+    """Removes the files from the page cache and returns how many bytes of them are left.
+
+    posix_fadvise(DONTNEED) drops the clean cached pages of one file, without root and
+    without touching other files. Dirty pages stay, so fsync() first writes out a file
+    that was just generated or copied. It is shared with the Flink script, which calls it
+    after its JVM warm-up job.
+    """
+    for path in paths:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    return sum(cached_bytes(path) for path in paths)
+
+
 def worker_containers():
     """Names of the running worker containers, sorted (loggrid-worker-1, -2, ...)."""
     out = run(["docker", "compose", "ps", "--format", "{{.Name}}", "worker"])
@@ -342,12 +410,13 @@ def failure_times(failures, t_kill_ms):
 
 
 def run_scenario(dataset, kill_at, baseline_job_ms, reference, timeout_s, build, workers, kill_count,
-                 worker_mem_mib=0):
+                 worker_mem_mib=0, cold=False):
     """Runs one analysis on a fresh cluster.
 
     kill_at: fraction of baseline_job_ms (0..1) after which `kill_count` workers get
              SIGKILL, or None for a run without a failure.
     worker_mem_mib: RAM limit per worker that LOGGRID_WORKER_MEM must have set, 0 = none.
+    cold: remove the dataset from the page cache right before the search starts.
     """
     result = {"kill_at": kill_at, "ref_count": reference["count"], "killed_at_chunk": None,
               "workers": workers, "kill_count": kill_count if kill_at is not None else 0}
@@ -360,6 +429,13 @@ def run_scenario(dataset, kill_at, baseline_job_ms, reference, timeout_s, build,
         wait_for_workers(workers, 30)
         names = worker_containers()
         check_worker_memory(names, worker_mem_mib)
+        if cold:
+            # Last step before the search, after the cluster is up, so nothing reads the
+            # dataset between the eviction and the start
+            left = evict_from_page_cache(dataset_files(dataset))
+            if left > MAX_COLD_CACHED_MB * 1024**2:
+                raise ClusterNotReady(f"{left / 1024**2:.0f} MiB of the dataset still in the "
+                                      f"page cache after eviction")
         # Chosen before the search, so that `docker compose ps` does not delay the kill
         victims = names[:kill_count] if kill_at is not None else []
 
@@ -490,7 +566,7 @@ CSV_FIELDS = [
     "resume_ms", "recover_ms", "reclaimed", "throughput_mib_s", "overhead_ms",
     # LogGrid configuration and checks
     "timestamp", "commit", "dataset", "files", "size_mb", "workers", "worker_cpus",
-    "worker_threads", "worker_mem_mb", "chunk_mb", "kill_count", "kill_at", "killed_at_chunk", "failures",
+    "worker_threads", "worker_mem_mb", "cold", "chunk_mb", "kill_count", "kill_at", "killed_at_chunk", "failures",
     "clock_drift_ms", "ref_count", "count", "errors", "failed_chunks", "chunks", "ok", "error",
 ]
 
@@ -523,12 +599,14 @@ def environment(context, results):
                if context["worker_threads"] else "liczba wątków automatyczna")
     memory = (f"limit RAM {context['worker_mem_mb']} MiB na workera, bez swapu"
               if context["worker_mem_mb"] else "bez limitu RAM")
+    cache = ("dane czytane z dysku (page cache czyszczony przed każdym przebiegiem)"
+             if context["cold"] else "dane w page cache po rozgrzewce")
     # Chunk count comes from the master, so the line stays true for any chunk size
     chunks = next((r["chunks"].split("/")[1] for r in results if "chunks" in r), "?")
     return (f"Commit `{context['commit']}`, zbiór `{context['dataset']}`: {context['files']} plików, "
             f"{context['size_mb']} MB, {chunks} chunków po {context['chunk_mb']} MiB, "
             f"docker compose na jednej maszynie, "
-            f"{cpus}, {threads}, {memory}, referencja `tools/reference/ref.py`.")
+            f"{cpus}, {threads}, {memory}, {cache}, referencja `tools/reference/ref.py`.")
 
 
 def main():
@@ -557,6 +635,9 @@ def main():
     parser.add_argument("--worker-mem", default="0",
                         help="RAM limit per worker container, e.g. 4g or 512m, covering the "
                              "process and its page cache, without swap; 0 = no limit (default: 0)")
+    parser.add_argument("--cold", action="store_true",
+                        help="remove the dataset from the page cache before every run, so it is "
+                             "read from disk (Linux only)")
     parser.add_argument("--worker-threads", type=int,
                         help="threads per worker (LOGGRID_WORKER_THREADS), 0 = auto; default: "
                              "--worker-cpus rounded up, or 0 without a CPU limit")
@@ -627,6 +708,8 @@ def main():
         "worker_threads": args.worker_threads,
         # Empty without a limit, like the files written before the column existed
         "worker_mem_mb": args.worker_mem_mib or "",
+        # 1 with --cold; empty otherwise, like the files written before the column existed
+        "cold": 1 if args.cold else "",
         "chunk_mb": args.chunk_mb,
     }
 
@@ -641,7 +724,7 @@ def main():
         r = run_scenario(args.dataset, kill_at, baseline_job_ms, reference, args.timeout,
                          build=not results,  # images do not change between runs
                          workers=workers, kill_count=args.kill_count,
-                         worker_mem_mib=args.worker_mem_mib)
+                         worker_mem_mib=args.worker_mem_mib, cold=args.cold)
         r["run"] = len(results) + 1
         r["warmup"] = int(warmup)
         if kill_at is None and r.get("job_ms"):
