@@ -18,10 +18,12 @@ from collections import Counter
 from itertools import count
 from pathlib import Path
 
-from kill_worker import (CSV_FIELDS, MAX_CLOCK_DRIFT_MS, MAX_KILL_DELAY, REPO_ROOT, append_csv,
-                         load_reference)
+from kill_worker import (CSV_FIELDS, MAX_CLOCK_DRIFT_MS, MAX_COLD_CACHED_MB, MAX_KILL_DELAY,
+                         REPO_ROOT, ClusterNotReady, append_csv, check_worker_memory,
+                         evict_from_page_cache, load_reference, parse_mem_mib)
 
 CHUNK_MB = 5
+MIN_TM_PROCESS_MIB = 984
 FLINK = REPO_ROOT / "flink"
 TERMINAL = {"FINISHED", "FAILED", "CANCELED", "SUSPENDED"}
 STATS = ("count", "errors", "scale", "sum_scaled", "min_scaled", "max_scaled")
@@ -116,7 +118,8 @@ class Cluster:
     and exposes its state. TaskManagers execute the work and are the only containers eligible
     for failure injection.
     """
-    def __init__(self, dataset, workers, restart, *, failover="region", heartbeat="default", parallelism=None, restart_delay=0):
+    def __init__(self, dataset, workers, restart, *, failover="region", heartbeat="default", parallelism=None, restart_delay=0,
+                 worker_mem_mib=0, tm_process_mib=None):
         """Prepare the Compose command and environment without starting containers.
 
         Mount the dataset directory and choose the restart policy. The fixed-delay option allows
@@ -124,6 +127,7 @@ class Cluster:
         the same source parallelism without increasing their CPU quotas.
         """
         self.workers = workers
+        self.worker_mem_mib = worker_mem_mib
         self.failover = failover
         self.parallelism = parallelism or workers * 2
         self.slots = max(2, math.ceil(self.parallelism / max(workers - 1, 1)))
@@ -144,7 +148,11 @@ class Cluster:
         if heartbeat == "short":
             common += "\nheartbeat.interval: 1000 ms\nheartbeat.timeout: 8000 ms"
         self.env["FLINK_TM_SLOTS"] = str(self.slots)
+        self.env["FLINK_TM_MEM"] = f"{worker_mem_mib}m"
         self.env["FLINK_TASKMANAGER_EXTRA"] = common
+        if tm_process_mib is not None:
+            self.env["FLINK_TASKMANAGER_EXTRA"] += (
+                f"\ntaskmanager.memory.process.size: {tm_process_mib}m")
         self.env["FLINK_JOBMANAGER_EXTRA"] = (
             common + "\nweb.refresh-interval: 50 ms"
             + f"\njobmanager.execution.failover-strategy: {failover}"
@@ -178,6 +186,7 @@ class Cluster:
                 if (overview["taskmanagers"] == self.workers
                         and overview["slots-available"] == self.slots * self.workers):
                     self.containers = self.inspect_workers()
+                    check_worker_memory([c["Id"] for c in self.containers], self.worker_mem_mib)
                     return
             except (urllib.error.URLError, TimeoutError, ConnectionError):
                 pass
@@ -195,13 +204,18 @@ class Cluster:
             "exec", "-T", "jobmanager", "flink", "run", "-p", str(args.parallelism),
             "/tmp/benchmark.jar", f"/data/{args.dataset.name}",
         ]
-        if not getattr(args, "cold", True):
+        if not getattr(args, "cold_jvm", True):
             result = run(command, env=self.env, timeout=args.timeout)
             validate_stats(read_stats(result), reference)
             jobs = self.get("/jobs/overview")["jobs"]
             if len(jobs) != 1 or jobs[0]["state"] != "FINISHED":
                 raise RuntimeError("expected one finished warm-up job")
             self.observations["warmup_jid"] = jobs[0]["jid"]
+        if args.cold:
+            left = evict_from_page_cache([args.dataset])
+            if left > MAX_COLD_CACHED_MB * 1024**2:
+                raise ClusterNotReady(f"{left / 1024**2:.0f} MiB of the dataset still in the "
+                                      f"page cache after eviction")
 
         self.log_file = tempfile.TemporaryFile()
         self.log_process = subprocess.Popen(
@@ -444,10 +458,11 @@ def kill_too_late(cluster, threshold_ms, baseline_ms):
 
 
 def scenario(args, reference, fraction, baseline_ms):
-    """Run one measurement, retaining cold/2 s for callers predating the CLI options."""
+    """Run one measurement, retaining cold JVM/2 s for callers predating the CLI options."""
     cluster = Cluster(args.dataset, args.workers, args.restart, failover=args.failover,
                       heartbeat=args.heartbeat, parallelism=args.parallelism,
-                      restart_delay=getattr(args, "restart_delay", 2))
+                      restart_delay=getattr(args, "restart_delay", 2),
+                      worker_mem_mib=args.worker_mem_mib, tm_process_mib=args.tm_process_mib)
     row = cluster.timing
     row.update(kill_at=fraction, kill_count=int(fraction is not None), ref_count=reference["count"])
     started = False
@@ -482,7 +497,8 @@ def scenario(args, reference, fraction, baseline_ms):
             row["throughput_mib_s"] = round(args.dataset.stat().st_size / 1024**2 * 1000 / row["job_ms"], 1)
         elif cluster.killed_at:
             row["overhead_ms"] = round(row["job_ms"] - baseline_ms)
-    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError,
+            ClusterNotReady) as error:
         failed = started or isinstance(error, WrongResult)
         row.update(error=str(error), ok=f"{'FAIL' if failed else 'ERROR'} ({error})")
     finally:
@@ -495,6 +511,35 @@ def scenario(args, reference, fraction, baseline_ms):
     return row, dict(readers=cluster.placement, slots_per_worker=cluster.slots, **cluster.observations)
 
 
+def add_memory_options(parser):
+    """Add the options shared by the kill runner and the heartbeat study."""
+    parser.add_argument("--worker-mem", default="0",
+                        help="RAM limit per TaskManager container, e.g. 4g, without swap; "
+                             "0 = no limit (default: 0)")
+    parser.add_argument("--tm-process-mem",
+                        help="taskmanager.memory.process.size, e.g. 1728m; default: 7/8 of "
+                             "--worker-mem, or the image default (1728m) without a limit")
+
+
+def resolve_memory(parser, args):
+    """Set worker_mem_mib and tm_process_mib, or stop on a budget Flink cannot start with."""
+    sizes = {}
+    for option, text in (("--worker-mem", args.worker_mem), ("--tm-process-mem", args.tm_process_mem)):
+        try:
+            sizes[option] = None if text is None else parse_mem_mib(text)
+        except ValueError as error:
+            parser.error(f"{option}: {error}")
+    limit, process = sizes["--worker-mem"], sizes["--tm-process-mem"]
+    if process is None and limit:
+        process = limit * 7 // 8
+    if process is not None and process < MIN_TM_PROCESS_MIB:
+        parser.error(f"a TaskManager needs a process size of at least {MIN_TM_PROCESS_MIB} MiB, "
+                     f"got {process} MiB; raise --worker-mem or --tm-process-mem")
+    if limit and process > limit:
+        parser.error("--tm-process-mem exceeds --worker-mem")
+    args.worker_mem_mib, args.tm_process_mib = limit, process
+
+
 def main():
     """Run explicit warm-ups, measured baselines and time-triggered failure scenarios."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -505,7 +550,11 @@ def main():
     parser.add_argument("--parallelism", type=int, help="default: two readers per worker")
     parser.add_argument("--repeat", type=int, default=2)
     parser.add_argument("--warmup", type=int, default=0, help="extra discarded runs on separate clusters")
-    parser.add_argument("--cold", action="store_true", help="skip the in-cluster JVM warm-up")
+    parser.add_argument("--cold", action="store_true",
+                        help="remove the dataset from the page cache right before the timed job, "
+                             "so it is read from disk (Linux only)")
+    parser.add_argument("--cold-jvm", action="store_true", help="skip the in-cluster JVM warm-up")
+    add_memory_options(parser)
     parser.add_argument("--restart-delay", type=int, help="fixed restart delay in seconds (default: 0)")
     parser.add_argument("--kill-at", type=float, nargs="*", default=[0.25, 0.5, 0.75],
                         help="fractions of mean failure-free job_ms; empty for baseline only")
@@ -515,6 +564,9 @@ def main():
     parser.add_argument("--timeout", type=float, default=240)
     parser.add_argument("--csv", type=Path)
     args = parser.parse_args()
+    resolve_memory(parser, args)
+    if args.cold and not sys.platform.startswith("linux"):
+        parser.error("--cold works only on Linux")
     if args.restart_delay is not None and (args.restart_delay < 0 or args.restart != "fixed-delay"):
         parser.error("--restart-delay requires fixed-delay and nonnegative seconds")
     if args.restart == "fixed-delay" and args.restart_delay is None:
@@ -544,9 +596,11 @@ def main():
     context = dict(commit=run(["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"]),
                    system="flink", dataset=args.dataset.name, files=1, size_mb=round(size),
                    workers=args.workers, worker_cpus=2.0, worker_threads=args.parallelism // args.workers,
-                   chunk_mb=CHUNK_MB)
+                   chunk_mb=CHUNK_MB, worker_mem_mb=args.worker_mem_mib or "",
+                   cold=1 if args.cold else "")
     print(f"Results: {csv_path} (workers={args.workers}, p={args.parallelism}, "
-          f"cold={args.cold}, restart={args.restart}, delay_s={args.restart_delay}, "
+          f"mem_mib={args.worker_mem_mib or 'unlimited'}, process_mib={args.tm_process_mib or 'default'}, "
+          f"cold={args.cold}, cold_jvm={args.cold_jvm}, restart={args.restart}, delay_s={args.restart_delay}, "
           f"failover={args.failover}, heartbeat={args.heartbeat})", flush=True)
 
     def record(fraction=None, baseline_ms=None, warmup=False):
@@ -560,7 +614,8 @@ def main():
         with metadata.open("a") as stream:
             print(json.dumps(dict(run=row["run"], parallelism=args.parallelism, **observed,
                                   restart=args.restart, restart_delay_s=args.restart_delay,
-                                  cold=args.cold, failover=args.failover,
+                                  cold=args.cold, cold_jvm=args.cold_jvm,
+                                  tm_process_mib=args.tm_process_mib, failover=args.failover,
                                   heartbeat=args.heartbeat, rest_refresh_ms=50, baseline_job_ms=baseline_ms)), file=stream)
         print(f"run {row['run']} {row['ok']} job_ms={row.get('job_ms')} "
               f"wall_ms={row.get('wall_ms')} readers={list(observed['readers'].values())}", flush=True)

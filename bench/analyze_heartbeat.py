@@ -90,7 +90,7 @@ def load(folder, repeat):
         require(row["ok"] == "PASS", row["ok"])
         attempt = 0
         setups.add(tuple(row[k] for k in ("commit", "dataset", "files", "size_mb", "workers", "worker_cpus",
-                                           "worker_threads", "chunk_mb", "count", "errors", "chunks")))
+                                           "worker_threads", "worker_mem_mb", "chunk_mb", "count", "errors", "chunks")))
         require((row["files"], row["workers"], row["worker_threads"], row["chunk_mb"]) ==
                 ("1", "2", "2", "5") and float(row["worker_cpus"]) == 2, "Unexpected study settings")
         baseline = stats.mean(r["job_ms"] for r in cells[v, None]) if fraction else None

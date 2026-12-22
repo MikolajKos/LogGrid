@@ -18,6 +18,7 @@ services:
     depends_on:
       - jobmanager
     command: taskmanager
+    memswap_limit: ${FLINK_TM_MEM:-0}
     volumes:
       - ${FLINK_DATA_DIR:-./data}:/data:ro
     environment:
@@ -32,6 +33,7 @@ services:
       resources:
         limits:
           cpus: "2"
+          memory: ${FLINK_TM_MEM:-0}
   sql-client:
     image: flink:2.3.1-java17
     depends_on:

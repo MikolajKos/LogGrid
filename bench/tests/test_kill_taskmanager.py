@@ -1,6 +1,9 @@
 """Test benchmark decisions with simulated Flink responses and real CSV files."""
 
+import argparse
+import contextlib
 import csv
+import io
 import json
 import sys
 import tempfile
@@ -12,7 +15,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kill_taskmanager as bench
 import plot_kill_worker as plot
-from kill_worker import CSV_FIELDS, append_csv
+from kill_worker import CSV_FIELDS, ClusterNotReady, append_csv
 from plot_kill_worker import load_compare, load_runs
 
 REF = {"count": 2, "errors": 1, "scale": 10**10, "sum_scaled": 3,
@@ -136,6 +139,65 @@ class PlacementTest(unittest.TestCase):
         self.assertNotEqual(fixed.compose[-1], default.compose[-1])
 
 
+class MemoryTest(unittest.TestCase):
+    """Check the RAM limit of the TaskManager containers and the JVM budget inside it."""
+
+    def options(self, *argv):
+        parser = argparse.ArgumentParser()
+        bench.add_memory_options(parser)
+        args = parser.parse_args(argv)
+        with contextlib.redirect_stderr(io.StringIO()) as self.stderr:
+            bench.resolve_memory(parser, args)
+        return args.worker_mem_mib, args.tm_process_mib
+
+    def test_budget_follows_the_limit_unless_set_separately(self):
+        self.assertEqual(self.options(), (0, None))
+        self.assertEqual(self.options("--worker-mem", "4g"), (4096, 3584))
+        self.assertEqual(self.options("--worker-mem", "4g", "--tm-process-mem", "1728m"), (4096, 1728))
+        self.assertEqual(self.options("--tm-process-mem", "3g"), (0, 3072))
+
+    def test_rejects_budgets_that_cannot_run(self):
+        for argv, message in [(["--worker-mem", "2g", "--tm-process-mem", "3g"], "exceeds"),
+                              (["--worker-mem", "512m"], "984"),
+                              (["--tm-process-mem", "983m"], "984"),
+                              (["--tm-process-mem", "0"], "984"),
+                              (["--worker-mem", "lots"], "--worker-mem")]:
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit):
+                    self.options(*argv)
+                self.assertIn(message, self.stderr.getvalue())
+
+    def test_cluster_environment_ignores_values_exported_in_the_shell(self):
+        with patch.dict(bench.os.environ, FLINK_TM_MEM="1g"):
+            unlimited = bench.Cluster(Path(__file__), 2, "fixed-delay")
+            limited = bench.Cluster(Path(__file__), 2, "fixed-delay",
+                                    worker_mem_mib=4096, tm_process_mib=3584)
+        self.assertEqual(unlimited.env["FLINK_TM_MEM"], "0m")
+        self.assertNotIn("process.size", unlimited.env["FLINK_TASKMANAGER_EXTRA"])
+        self.assertEqual(limited.env["FLINK_TM_MEM"], "4096m")
+        self.assertIn("\ntaskmanager.memory.process.size: 3584m",
+                      limited.env["FLINK_TASKMANAGER_EXTRA"])
+        self.assertNotIn("process.size", limited.env["FLINK_JOBMANAGER_EXTRA"])
+
+    def test_start_checks_the_limit_of_every_taskmanager(self):
+        cluster = bench.Cluster(Path(__file__), 2, "fixed-delay",
+                                worker_mem_mib=4096, tm_process_mib=3584)
+        cluster.get = Mock(return_value={"taskmanagers": 2, "slots-available": 8})
+        cluster.inspect_workers = Mock(return_value=[{"Id": "a"}, {"Id": "b"}])
+        for memory, swap, valid in [(4 * 1024**3, 4 * 1024**3, True), (0, 0, False),
+                                    (4 * 1024**3, 8 * 1024**3, False)]:
+            with self.subTest(memory=memory, swap=swap), \
+                    patch.object(bench, "run", side_effect=["", "127.0.0.1:1234"]), \
+                    patch("kill_worker.run", return_value=f"/a {4 * 1024**3} {4 * 1024**3}\n"
+                                                          f"/b {memory} {swap}\n") as inspect:
+                if valid:
+                    cluster.start()
+                else:
+                    with self.assertRaisesRegex(ClusterNotReady, "b has memory"):
+                        cluster.start()
+                self.assertEqual(inspect.call_args.args[0][-2:], ["a", "b"])
+
+
 class ProgressTest(unittest.TestCase):
     """Exercise progress tracking independently of Docker's log delivery timing."""
 
@@ -236,7 +298,7 @@ class MonitorTest(unittest.TestCase):
             {"jobs": [warm]}, {"jobs": [warm]}, {"jobs": [warm, {"jid": "timed"}]},
             self.finished, {"subtasks": [task("FINISHED"), dict(task("FINISHED"), subtask=1,
                                                               **{"taskmanager-id": "other"})]}])
-        args = Mock(jar=Path(__file__), dataset=Path(__file__), parallelism=2, timeout=3, cold=False)
+        args = Mock(jar=Path(__file__), dataset=Path(__file__), parallelism=2, timeout=3, cold_jvm=False, cold=False)
         with patch.object(bench, "run", side_effect=["", json.dumps(REF)]) as run, \
                 patch.object(bench.subprocess, "Popen") as process:
             client = cluster.start_job(args, None, REF)
@@ -248,7 +310,7 @@ class MonitorTest(unittest.TestCase):
 
     def test_bad_warmup_result_prevents_measurement(self):
         cluster = bench.Cluster(Path(__file__), 2, "fixed-delay")
-        args = Mock(jar=Path(__file__), dataset=Path(__file__), parallelism=4, timeout=3, cold=False)
+        args = Mock(jar=Path(__file__), dataset=Path(__file__), parallelism=4, timeout=3, cold_jvm=False, cold=False)
         with patch.object(bench, "run", side_effect=["", json.dumps(dict(REF, count=0))]), \
                 patch.object(bench.subprocess, "Popen") as process:
             with self.assertRaisesRegex(RuntimeError, "differs from ref"):
@@ -285,6 +347,48 @@ class MonitorTest(unittest.TestCase):
 
         self.assertTrue(self.run_scenario(wrong_result).startswith("FAIL (differs from ref.py: count"))
         self.assertTrue(self.run_scenario(RuntimeError("no slots")).startswith("ERROR (no slots"))
+
+    def test_dataset_is_evicted_between_the_warmup_and_the_timed_job(self):
+        cluster = bench.Cluster(Path(__file__), 2, "fixed-delay")
+        cluster.get = Mock(return_value={"jobs": [{"jid": "warm", "state": "FINISHED"}]})
+        args = Mock(jar=Path(__file__), dataset=Path(__file__), parallelism=4, timeout=3,
+                    cold_jvm=False, cold=True)
+        events = []
+
+        def command(argv, **_):
+            events.append("warmup" if "exec" in argv else "copy")
+            return json.dumps(REF)
+
+        with patch.object(bench, "run", side_effect=command), \
+                patch.object(bench, "evict_from_page_cache",
+                             side_effect=lambda paths: events.append(paths) or 0), \
+                patch.object(bench.subprocess, "Popen", side_effect=lambda argv, **_: events.append(
+                    "timed" if "--report-splits" in argv else "logs")):
+            cluster.start_job(args, None, REF)
+        self.addCleanup(cluster.log_file.close)
+        self.assertEqual([e for e in events if e != "logs"],
+                         ["copy", "warmup", [args.dataset], "timed"])
+
+    def test_dataset_left_in_the_page_cache_is_an_error(self):
+        for left, allowed in [(1024**2, True), (1024**2 + 1, False)]:
+            with self.subTest(left=left):
+                cluster = bench.Cluster(Path(__file__), 2, "fixed-delay")
+                args = Mock(jar=Path(__file__), dataset=Path(__file__), parallelism=4, timeout=3,
+                            cold_jvm=True, cold=True)
+                with patch.object(bench, "run", return_value=""), \
+                        patch.object(bench, "evict_from_page_cache", return_value=left), \
+                        patch.object(bench.subprocess, "Popen") as process:
+                    if allowed:
+                        cluster.start_job(args, None, REF)
+                        cluster.log_file.close()
+                    else:
+                        with self.assertRaisesRegex(ClusterNotReady, "page cache"):
+                            cluster.start_job(args, None, REF)
+                        process.assert_not_called()
+
+    def test_failed_setup_check_is_an_error_row(self):
+        verdict = self.run_scenario(ClusterNotReady("no RAM limit"))
+        self.assertEqual(verdict, "ERROR (no RAM limit)")
 
     def test_unrelated_jobs_still_rejected(self):
         cluster = Mock(submitted=time.monotonic(), observations={"warmup_jid": "warm"})
@@ -417,6 +521,7 @@ class CsvCompatibilityTest(unittest.TestCase):
             self.assertEqual(scenario.call_count, 8)
             settings = scenario.call_args.args[0]
             self.assertFalse(settings.cold)
+            self.assertFalse(settings.cold_jvm)
             self.assertEqual(settings.restart_delay, 0)
             self.assertEqual(scenario.call_args_list[2].args[2:], (.25, 1500))
             with path.open() as stream:
@@ -426,6 +531,7 @@ class CsvCompatibilityTest(unittest.TestCase):
             self.assertEqual([r["run"] for r in rows], list(map(str, range(1, 9))))
             self.assertEqual(rows[0]["system"], "flink")
             self.assertEqual(rows[0]["worker_cpus"], "2.0")
+            self.assertEqual({(r["worker_mem_mb"], r["cold"]) for r in rows}, {("", "")})
             self.assertEqual(load_runs([path])[0][""], [1.1, 2.1])
             self.assertEqual(load_runs([path], "job_ms")[0][""], [1, 2])
             for cpu in ("2", "3"):
@@ -440,6 +546,33 @@ class CsvCompatibilityTest(unittest.TestCase):
                 else:
                     with self.assertRaises(SystemExit):
                         load_compare(pairs)
+
+    def test_memory_and_cold_settings_reach_the_csv_and_sidecar(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir, "flink.csv")
+            argv = ["bench", "--dataset", __file__, "--jar", __file__, "--csv", str(path),
+                    "--repeat", "1", "--kill-at", "--worker-mem", "4g",
+                    "--tm-process-mem", "1728m", "--cold"]
+            row = {"ok": "PASS", "job_ms": 1000, "wall_ms": 1100, "kill_at": None, "kill_count": 0}
+            with patch.object(sys, "argv", argv), patch.object(bench, "load_reference", return_value=REF), \
+                    patch.object(bench, "run", return_value="test"), \
+                    patch.object(sys, "platform", "linux"), \
+                    patch.object(bench, "scenario", return_value=(row, {"readers": {}})), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                bench.main()
+            with path.open() as stream:
+                saved = next(csv.DictReader(stream))
+            sidecar = json.loads(Path(f"{path}.jsonl").read_text())
+            self.assertEqual((saved["worker_mem_mb"], saved["cold"]), ("4096", "1"))
+            self.assertEqual((sidecar["tm_process_mib"], sidecar["cold"], sidecar["cold_jvm"]),
+                             (1728, True, False))
+
+    def test_cold_needs_linux(self):
+        argv = ["bench", "--dataset", __file__, "--jar", __file__, "--cold"]
+        with patch.object(sys, "argv", argv), patch.object(sys, "platform", "darwin"), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            bench.main()
+        self.assertIn("Linux", stderr.getvalue())
 
     def test_chart_cli_selects_correct_seconds_and_threshold(self):
         """Check rendered values with the metric option both before and after the CSV."""

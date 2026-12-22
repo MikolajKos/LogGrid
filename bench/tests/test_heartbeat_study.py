@@ -51,7 +51,8 @@ class StudyTest(unittest.TestCase):
 
         with redirect_stdout(io.StringIO()), tempfile.TemporaryDirectory() as tmp, patch.object(study, "measure", sample):
             folder = Path(tmp)
-            study.study(SimpleNamespace(out=folder, dataset=Path(__file__), repeat=2), {})
+            study.study(SimpleNamespace(out=folder, dataset=Path(__file__), repeat=2,
+                                        worker_mem_mib=4096, tm_process_mib=3584), {})
             log = [json.loads(line) for line in (folder / "observations.jsonl").read_text().splitlines()]
             for variant in study.VARIANTS:
                 with (folder / f"{variant}.csv").open() as stream:
@@ -59,7 +60,10 @@ class StudyTest(unittest.TestCase):
                 self.assertEqual(len(rows), 10)
                 self.assertEqual([r["warmup"] for r in rows], ["1"] + ["0"] * 9)
                 self.assertEqual(rows[1]["ok"], "INVALID (clock)")
+                self.assertEqual({r["worker_mem_mb"] for r in rows}, {"4096"})
                 meta = [o for o in log if o["variant"] == variant]
+                self.assertEqual({o["tm_process_mib"] for o in meta},
+                                 {None if variant == "loggrid" else 3584})
                 self.assertEqual([o["attempt"] for o in meta[:4]], [0, 0, 1, 0])
                 self.assertEqual([o["block"] for o in meta[:4]], [0, 1, 1, 2])
 
@@ -70,9 +74,29 @@ class StudyTest(unittest.TestCase):
                 folder = Path(tmp)
                 with patch.object(study, "measure", return_value=({"ok": verdict}, {})) as measure:
                     with redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, verdict):
-                        study.study(SimpleNamespace(out=folder, dataset=Path(__file__), repeat=1), {})
+                        study.study(SimpleNamespace(out=folder, dataset=Path(__file__), repeat=1,
+                                                    worker_mem_mib=0, tm_process_mib=None), {})
                 self.assertEqual(measure.call_count, attempts)
                 self.assertEqual(len((folder / "observations.jsonl").read_text().splitlines()), attempts)
+
+    def test_both_systems_get_the_same_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["study", "--dataset", __file__, "--jar", __file__, "--out", str(Path(tmp, "out")),
+                    "--worker-mem", "4g"]
+            with patch.object(sys, "argv", argv), patch.dict(study.os.environ), \
+                    patch.object(study.loggrid, "load_reference", return_value={}), \
+                    patch.object(study, "study") as start:
+                study.main()
+                self.assertEqual(study.os.environ["LOGGRID_WORKER_MEM"], "4096m")
+        args = start.call_args.args[0]
+        with patch.object(study.loggrid, "run_scenario", return_value={"ok": "PASS"}) as scenario:
+            study.measure(args, {}, "loggrid", None, None)
+        self.assertEqual(scenario.call_args.kwargs["worker_mem_mib"], 4096)
+        with patch.object(study.flink, "Cluster", side_effect=study.flink.ClusterNotReady("stop")) as cluster:
+            with self.assertRaises(study.flink.ClusterNotReady):
+                study.measure(args, {}, "short", None, None)
+        self.assertEqual(cluster.call_args.kwargs["worker_mem_mib"], 4096)
+        self.assertEqual(cluster.call_args.kwargs["tm_process_mib"], 3584)
 
 
 if __name__ == "__main__":
