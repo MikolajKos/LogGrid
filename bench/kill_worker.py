@@ -34,6 +34,7 @@ Usage (from the repository root):
     python3 bench/kill_worker.py --dataset ch60.csv                  # baseline + kills at 25/50/75%
     python3 bench/kill_worker.py --dataset ch60.csv --kill-at --repeat 5   # timing runs only
     python3 bench/kill_worker.py --dataset ch60.csv --workers 2 4 --kill-count 1 --worker-cpus 2
+    python3 bench/kill_worker.py --dataset ch60.csv --worker-cpus 2 --worker-mem 4g  # RAM limit
     python3 bench/kill_worker.py --dataset ch60.csv --reference ch60.ref.json
     python3 bench/kill_worker.py --dataset ch60.csv --kill-at --chunk-mb 16   # 16 MiB chunks
     python3 bench/kill_worker.py --dataset ch60.csv --no-baseline --baseline-job-ms 1403
@@ -289,6 +290,33 @@ def wait_for_workers(count, timeout_s):
     raise ClusterNotReady(f"Not all {count} workers connected")
 
 
+def parse_mem_mib(text):
+    """MiB from a Docker-style size such as 4g, 512m or 4096 (MiB without a unit); 0 = no limit."""
+    units = {"m": 1, "g": 1024}
+    text = text.strip().lower()
+    number, unit = (text[:-1], text[-1]) if text[-1:] in units else (text, "m")
+    value = float(number) * units[unit]
+    if value < 0 or value != int(value):
+        raise ValueError(f"{text!r} is not a whole number of MiB")
+    return int(value)
+
+
+def check_worker_memory(names, limit_mib):
+    """Stops the run unless Docker applied the RAM limit to every worker, with no swap.
+
+    Docker reports 0 for both values when there is no limit. A limit that silently did
+    not apply would make the run measure another setup than the one in its CSV row.
+    """
+    expected = limit_mib * 1024**2
+    out = run(["docker", "inspect", "--format",
+               "{{.Name}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}", *names])
+    for line in out.splitlines():
+        name, memory, swap = line.split()
+        if int(memory) != expected or int(swap) != expected:
+            raise ClusterNotReady(f"{name.lstrip('/')} has memory {memory} B and memory+swap "
+                                  f"{swap} B, expected {expected} B for both")
+
+
 def worker_containers():
     """Names of the running worker containers, sorted (loggrid-worker-1, -2, ...)."""
     out = run(["docker", "compose", "ps", "--format", "{{.Name}}", "worker"])
@@ -313,11 +341,13 @@ def failure_times(failures, t_kill_ms):
     }
 
 
-def run_scenario(dataset, kill_at, baseline_job_ms, reference, timeout_s, build, workers, kill_count):
+def run_scenario(dataset, kill_at, baseline_job_ms, reference, timeout_s, build, workers, kill_count,
+                 worker_mem_mib=0):
     """Runs one analysis on a fresh cluster.
 
     kill_at: fraction of baseline_job_ms (0..1) after which `kill_count` workers get
              SIGKILL, or None for a run without a failure.
+    worker_mem_mib: RAM limit per worker that LOGGRID_WORKER_MEM must have set, 0 = none.
     """
     result = {"kill_at": kill_at, "ref_count": reference["count"], "killed_at_chunk": None,
               "workers": workers, "kill_count": kill_count if kill_at is not None else 0}
@@ -328,8 +358,10 @@ def run_scenario(dataset, kill_at, baseline_job_ms, reference, timeout_s, build,
             + (["--build"] if build else []))
         wait_for_master(f"{MASTER}/api/status/0", 30)
         wait_for_workers(workers, 30)
+        names = worker_containers()
+        check_worker_memory(names, worker_mem_mib)
         # Chosen before the search, so that `docker compose ps` does not delay the kill
-        victims = worker_containers()[:kill_count] if kill_at is not None else []
+        victims = names[:kill_count] if kill_at is not None else []
 
         start = time.monotonic()
         search_id = post_json(f"{MASTER}/api/search", {"path": dataset})["searchId"]
@@ -458,7 +490,7 @@ CSV_FIELDS = [
     "resume_ms", "recover_ms", "reclaimed", "throughput_mib_s", "overhead_ms",
     # LogGrid configuration and checks
     "timestamp", "commit", "dataset", "files", "size_mb", "workers", "worker_cpus",
-    "worker_threads", "chunk_mb", "kill_count", "kill_at", "killed_at_chunk", "failures",
+    "worker_threads", "worker_mem_mb", "chunk_mb", "kill_count", "kill_at", "killed_at_chunk", "failures",
     "clock_drift_ms", "ref_count", "count", "errors", "failed_chunks", "chunks", "ok", "error",
 ]
 
@@ -489,12 +521,14 @@ def environment(context, results):
             if context["worker_cpus"] else "bez limitu CPU")
     threads = (f"{context['worker_threads']} wątków na workera"
                if context["worker_threads"] else "liczba wątków automatyczna")
+    memory = (f"limit RAM {context['worker_mem_mb']} MiB na workera, bez swapu"
+              if context["worker_mem_mb"] else "bez limitu RAM")
     # Chunk count comes from the master, so the line stays true for any chunk size
     chunks = next((r["chunks"].split("/")[1] for r in results if "chunks" in r), "?")
     return (f"Commit `{context['commit']}`, zbiór `{context['dataset']}`: {context['files']} plików, "
             f"{context['size_mb']} MB, {chunks} chunków po {context['chunk_mb']} MiB, "
             f"docker compose na jednej maszynie, "
-            f"{cpus}, {threads}, referencja `tools/reference/ref.py`.")
+            f"{cpus}, {threads}, {memory}, referencja `tools/reference/ref.py`.")
 
 
 def main():
@@ -520,6 +554,9 @@ def main():
                         help="how many workers to kill at each kill point (default: 1)")
     parser.add_argument("--worker-cpus", type=float, default=0,
                         help="CPU limit per worker container, 0 = no limit (default: 0)")
+    parser.add_argument("--worker-mem", default="0",
+                        help="RAM limit per worker container, e.g. 4g or 512m, covering the "
+                             "process and its page cache, without swap; 0 = no limit (default: 0)")
     parser.add_argument("--worker-threads", type=int,
                         help="threads per worker (LOGGRID_WORKER_THREADS), 0 = auto; default: "
                              "--worker-cpus rounded up, or 0 without a CPU limit")
@@ -554,11 +591,18 @@ def main():
         parser.error("--worker-threads must be from 0 to 256")
     if not 1 <= args.chunk_mb <= 4096:  # range checked by LoadMasterConfigFromEnv()
         parser.error("--chunk-mb must be from 1 to 4096")
+    try:
+        args.worker_mem_mib = parse_mem_mib(args.worker_mem)
+    except ValueError as e:
+        parser.error(f"--worker-mem: {e}")
+    if 0 < args.worker_mem_mib < 64:
+        parser.error("--worker-mem below 64 MiB leaves no room for the worker process")
 
     # Read by docker-compose.yml for every `docker compose up`; set here so a
     # value exported in the shell cannot change the run without being recorded
     os.environ["LOGGRID_WORKER_CPUS"] = f"{args.worker_cpus:g}"
     os.environ["LOGGRID_WORKER_THREADS"] = str(args.worker_threads)
+    os.environ["LOGGRID_WORKER_MEM"] = f"{args.worker_mem_mib}m"
     os.environ["LOGGRID_CHUNK_MB"] = str(args.chunk_mb)
     # The script talks to the API at MASTER and the Workers find the Master by its
     # service name, so the connection settings must keep their defaults: a host or
@@ -581,6 +625,8 @@ def main():
         "size_mb": round(dataset_size_mb(args.dataset)),
         "worker_cpus": args.worker_cpus,
         "worker_threads": args.worker_threads,
+        # Empty without a limit, like the files written before the column existed
+        "worker_mem_mb": args.worker_mem_mib or "",
         "chunk_mb": args.chunk_mb,
     }
 
@@ -594,7 +640,8 @@ def main():
     def measure(workers, kill_at=None, baseline_job_ms=None, warmup=False):
         r = run_scenario(args.dataset, kill_at, baseline_job_ms, reference, args.timeout,
                          build=not results,  # images do not change between runs
-                         workers=workers, kill_count=args.kill_count)
+                         workers=workers, kill_count=args.kill_count,
+                         worker_mem_mib=args.worker_mem_mib)
         r["run"] = len(results) + 1
         r["warmup"] = int(warmup)
         if kill_at is None and r.get("job_ms"):

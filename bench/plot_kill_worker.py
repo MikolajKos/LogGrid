@@ -116,7 +116,8 @@ def load_runs(paths, metric="wall_ms"):
 
 
 # Settings that must match across --compare files, so a bar differs only by the code
-SETUP_KEYS = ("dataset", "size_mb", "workers", "worker_cpus", "worker_threads", "chunk_mb")
+SETUP_KEYS = ("dataset", "size_mb", "workers", "worker_cpus", "worker_threads", "worker_mem_mb",
+              "chunk_mb")
 
 # Files written before kill_worker.py recorded the chunk size have no chunk_mb column;
 # all of them were measured with the fixed 5 MiB chunks
@@ -130,6 +131,11 @@ def chunk_mb(row):
     so it is not mistaken for a 5 MiB run.
     """
     return row["chunk_mb"] if "chunk_mb" in row else LEGACY_CHUNK_MB
+
+
+def memory_label(row):
+    """Subtitle part for the RAM limit; empty for runs without one and for older files."""
+    return f'{row["worker_mem_mb"]} MiB RAM, ' if row.get("worker_mem_mb") else ""
 
 
 def setup(row):
@@ -233,6 +239,7 @@ def render(columns, meta, skipped, title, scenario, compare, kill_unit):
     out.append(f'<text x="{left}" y="58" font-size="13" class="muted">'
                f'{escape(meta["dataset"])}, {meta["size_mb"]} MiB, {meta["workers"]} Workers × '
                f'{float(meta["worker_cpus"]):g} CPU × {meta["worker_threads"]} threads/readers, '
+               f'{memory_label(meta)}'
                f'{chunk_mb(meta)} MiB chunks, '
                f'{scenario}{runs}</text>')
     out.append(f'<text x="{left}" y="76" font-size="13" class="muted">'
